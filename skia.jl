@@ -6,6 +6,8 @@
 @use ModernGL: GLint, glBindFramebuffer, GL_FRAMEBUFFER, glGetFramebufferAttachmentParameteriv, GL_STENCIL,
                GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE
 
+const Libdl = Base.Libc.Libdl
+
 radians(a::Angle) = radians(convert(Radian, a))
 radians(a::Radian) = a.value
 radians(x) = x
@@ -94,7 +96,116 @@ mutable struct GPU
   target::Ptr{Skia.gr_backendrendertarget_t}
   surface::Ptr{Skia.sk_surface_t}
   size::Tuple{Int,Int}   # of the window's framebuffer, in the screen's pixels
+  last_cleanup::Float64  # time() of the last deferred GPU cache sweep
 end
+
+# Skia's C wrapper doesn't expose GrDirectContext's resource cache controls, so
+# look up the exported C++ methods from libskia at init time. Going through
+# `dlopen(Skia.libskia)` stays compatible with `relocate!()` in built apps and
+# degrades cleanly to a no-op if a symbol is absent on another platform.
+mutable struct GPUCacheFns
+  set_limit::Ptr{Cvoid}
+  get_limit::Ptr{Cvoid}
+  get_usage::Ptr{Cvoid}
+  get_purgeable::Ptr{Cvoid}
+  purge_unlocked::Ptr{Cvoid}
+  deferred_cleanup::Ptr{Cvoid}
+end
+
+const gpu_cache_fns = GPUCacheFns(C_NULL, C_NULL, C_NULL, C_NULL, C_NULL, C_NULL)
+const DEFAULT_GPU_CACHE_MB = 64
+const GPU_CLEANUP_INTERVAL = 5.0      # seconds between deferred GPU cache sweeps
+const GPU_CLEANUP_UNUSED_MS = 10_000  # purge unlocked resources unused for 10s
+const gpu_cache_bytes = Ref{Int}(DEFAULT_GPU_CACHE_MB * 1024 * 1024)
+
+parse_gpu_cache_bytes() = begin
+  raw = get(ENV, "MINIFB_GPU_CACHE_MB", "")
+  mb = something(tryparse(Float64, raw), Float64(DEFAULT_GPU_CACHE_MB))
+  max(0, round(Int, mb * 1024 * 1024))
+end
+
+clear_gpu_cache_fns!() = begin
+  gpu_cache_fns.set_limit = C_NULL
+  gpu_cache_fns.get_limit = C_NULL
+  gpu_cache_fns.get_usage = C_NULL
+  gpu_cache_fns.get_purgeable = C_NULL
+  gpu_cache_fns.purge_unlocked = C_NULL
+  gpu_cache_fns.deferred_cleanup = C_NULL
+  nothing
+end
+
+"Look up Skia's GrDirectContext resource cache methods in the loaded libskia"
+init_gpu_cache_fns!() = begin
+  clear_gpu_cache_fns!()
+  h = try Libdl.dlopen(Skia.libskia) catch; C_NULL end
+  h == C_NULL && return nothing
+  sym(names...) = begin
+    for n in names
+      p = Libdl.dlsym(h, n; throw_error=false)
+      p !== nothing && p != C_NULL && return p
+    end
+    C_NULL
+  end
+  gpu_cache_fns.set_limit = sym(:_ZN15GrDirectContext21setResourceCacheLimitEm)
+  gpu_cache_fns.get_limit = sym(:_ZNK15GrDirectContext21getResourceCacheLimitEv)
+  gpu_cache_fns.get_usage = sym(:_ZNK15GrDirectContext21getResourceCacheUsageEPiPm)
+  gpu_cache_fns.get_purgeable = sym(:_ZNK15GrDirectContext30getResourceCachePurgeableBytesEv)
+  gpu_cache_fns.purge_unlocked = sym(:_ZN15GrDirectContext22purgeUnlockedResourcesE22GrPurgeResourceOptions)
+  gpu_cache_fns.deferred_cleanup = sym(
+    :_ZN15GrDirectContext22performDeferredCleanupENSt3__16chrono8durationIxNS0_5ratioILl1ELl1000EEEEE22GrPurgeResourceOptions,
+    :_ZN15GrDirectContext22performDeferredCleanupENSt6chrono8durationIxSt5ratioILl1ELl1000EEEE22GrPurgeResourceOptions,
+  )
+  nothing
+end
+
+"Set the maximum bytes of GPU resources Skia may cache for `context`."
+set_gpu_cache_limit!(context::Ptr{Skia.gr_direct_context_t}, bytes::Integer) = begin
+  fn = gpu_cache_fns.set_limit
+  (context == C_NULL || fn == C_NULL) && return nothing
+  ccall(fn, Cvoid, (Ptr{Skia.gr_direct_context_t}, Csize_t), context, Csize_t(max(0, bytes)))
+  nothing
+end
+
+"Maximum bytes of GPU resources Skia may cache for `context`, or -1 when unavailable."
+gpu_cache_limit(context::Ptr{Skia.gr_direct_context_t}) = begin
+  fn = gpu_cache_fns.get_limit
+  (context == C_NULL || fn == C_NULL) && return -1
+  Int(ccall(fn, Csize_t, (Ptr{Skia.gr_direct_context_t},), context))
+end
+
+"Current `(count, bytes, purgeable)` of Skia's GPU resource cache for `context`."
+gpu_cache_usage(context::Ptr{Skia.gr_direct_context_t}) = begin
+  fn = gpu_cache_fns.get_usage
+  (context == C_NULL || fn == C_NULL) && return (count=0, bytes=0, purgeable=0)
+  cnt = Ref{Cint}(0)
+  bytes = Ref{Csize_t}(0)
+  ccall(fn, Cvoid, (Ptr{Skia.gr_direct_context_t}, Ref{Cint}, Ref{Csize_t}), context, cnt, bytes)
+  pfn = gpu_cache_fns.get_purgeable
+  purgeable = pfn == C_NULL ? 0 : Int(ccall(pfn, Csize_t, (Ptr{Skia.gr_direct_context_t},), context))
+  (count=Int(cnt[]), bytes=Int(bytes[]), purgeable=purgeable)
+end
+
+"Purge unlocked GPU resources and stale GPU text blobs from `context`."
+purge_gpu_cache!(context::Ptr{Skia.gr_direct_context_t}; scratch_only::Bool=false) = begin
+  fn = gpu_cache_fns.purge_unlocked
+  (context == C_NULL || fn == C_NULL) && return nothing
+  # GrPurgeResourceOptions: 0 = kAllResources, 1 = kScratchResourcesOnly
+  ccall(fn, Cvoid, (Ptr{Skia.gr_direct_context_t}, Cint), context, Cint(scratch_only ? 1 : 0))
+  nothing
+end
+
+"Purge unlocked GPU resources in `context` unused for at least `unused_ms` ms, plus stale GPU text blobs."
+deferred_gpu_cleanup!(context::Ptr{Skia.gr_direct_context_t}, unused_ms::Integer=GPU_CLEANUP_UNUSED_MS; scratch_only::Bool=false) = begin
+  fn = gpu_cache_fns.deferred_cleanup
+  (context == C_NULL || fn == C_NULL) && return nothing
+  ccall(fn, Cvoid, (Ptr{Skia.gr_direct_context_t}, Int64, Cint), context, Int64(unused_ms), Cint(scratch_only ? 1 : 0))
+  nothing
+end
+
+set_gpu_cache_limit!(w::AbstractWindow, bytes::Integer) = (g = get(gpus, objectid(w), nothing); g === nothing || set_gpu_cache_limit!(g.context, bytes); nothing)
+gpu_cache_limit(w::AbstractWindow) = (g = get(gpus, objectid(w), nothing); g === nothing ? -1 : gpu_cache_limit(g.context))
+gpu_cache_usage(w::AbstractWindow) = (g = get(gpus, objectid(w), nothing); g === nothing ? (count=0, bytes=0, purgeable=0) : gpu_cache_usage(g.context))
+purge_gpu_cache!(w::AbstractWindow; scratch_only::Bool=false) = (g = get(gpus, objectid(w), nothing); g === nothing || purge_gpu_cache!(g.context; scratch_only); nothing)
 
 "What Skia draws each window with on the graphics card, by `objectid`"
 const gpus = Dict{UInt,GPU}()
@@ -134,10 +245,13 @@ gpu!(w::AbstractWindow) = begin
     context = Skia.gr_direct_context_make_gl(interface)
     Skia.gr_glinterface_unref(interface)   # the context keeps its own reference
     context == C_NULL && return nothing
-    g = gpus[id] = GPU(context, C_NULL, C_NULL, (0, 0))
+    set_gpu_cache_limit!(context, gpu_cache_bytes[])
+    g = gpus[id] = GPU(context, C_NULL, C_NULL, (0, 0), time())
   end
   if g.size != size
+    was_sized = g.size != (0, 0)
     free_surface!(g)
+    was_sized && purge_gpu_cache!(g.context; scratch_only=true)
     info = Ref(Skia.gr_gl_framebufferinfo_t(0, 0x8058, false))   # framebuffer 0 is the window's own. 0x8058 is GL_RGBA8.
     g.target = Skia.gr_backendrendertarget_new_gl(Cint(size[1]), Cint(size[2]), Cint(0), Cint(stencil_bits()), info)
     g.surface = Skia.sk_surface_new_backend_render_target(g.context, g.target, Skia.GR_SURFACE_ORIGIN_BOTTOM_LEFT,
@@ -164,11 +278,17 @@ draw_with_gpu(f::Function, g::GPU, w::AbstractWindow, args...) = begin
     # The canvas lasts from frame to frame, so it mustn't keep this frame's scale or clip
     Skia.sk_canvas_restore_to_count(canvas, saves)
     Skia.gr_direct_context_flush_and_submit(g.context, false)
+    now = time()
+    if now - g.last_cleanup >= GPU_CLEANUP_INTERVAL
+      deferred_gpu_cleanup!(g.context, GPU_CLEANUP_UNUSED_MS)
+      g.last_cleanup = now
+    end
   end
   Drawn()
 end
 
 drop_gpu!(w::AbstractWindow) = begin
+  drop_buffer!(w)
   delete!(no_gpu, objectid(w))
   g = pop!(gpus, objectid(w), nothing)
   g === nothing && return
@@ -304,9 +424,15 @@ process makes one and keeps it.
 const srgb = Ref{Ptr{Skia.sk_color_space_t}}(C_NULL)
 
 function __init__()
+  empty!(gpus)
+  empty!(no_gpu)
+  empty!(buffers)
+  empty!(room)
   fontmgr[] = Skia.sk_fontmgr_ref_default()
   srgb[] = Skia.sk_colorspace_new_srgb()
   use_gpu[] = get(ENV, "MINIFB_GPU", "1") != "0"
+  gpu_cache_bytes[] = parse_gpu_cache_bytes()
+  init_gpu_cache_fns!()
 end
 
 mutable struct SkiaFont
@@ -320,10 +446,12 @@ end
 cleanup(f::SkiaFont) = Skia.sk_font_delete(f.raw)
 
 function SkiaFont(family=Skia.getDefaultFont(), size=5mm, weight=Skia.SK_FONT_STYLE_WEIGHT_NORMAL, slant=Skia.SK_FONT_STYLE_SLANT_UPRIGHT)
-  fontStyle = Skia.sk_fontstyle_new(Int32(weight), Int32(Skia.SK_FONT_STYLE_WIDTH_NORMAL), Skia.SK_FONT_STYLE_SLANT_UPRIGHT)
+  fontStyle = Skia.sk_fontstyle_new(Int32(weight), Int32(Skia.SK_FONT_STYLE_WIDTH_NORMAL), slant)
   typeface = Skia.sk_fontmgr_match_family_style(fontmgr[], family, fontStyle)
+  Skia.sk_fontstyle_delete(fontStyle)
   size = flt(size)
   skfont = Skia.sk_font_new_with_values(typeface, size, 1.0f0, 0.0f0)
+  typeface == C_NULL || Skia.sk_typeface_unref(typeface)
   f = SkiaFont(family, weight, slant, size, skfont)
   finalizer(cleanup, f)
   f
@@ -336,6 +464,7 @@ function text(canvas, pos, font, color, str)
   Skia.sk_paint_set_style(paint, Skia.SK_PAINT_STYLE_FILL)
   blob = Skia.sk_textblob_make_from_string(str, font.raw, Skia.SK_TEXT_ENCODING_UTF8)
   Skia.sk_canvas_draw_text_blob(canvas, blob, flt(pos[1]), flt(pos[2]), paint)
+  Skia.sk_textblob_unref(blob)
   Skia.sk_paint_delete(paint)
 end
 
@@ -383,12 +512,8 @@ line(canvas, from, to, width, color) = begin
 end
 
 function rounded_rectangle(canvas, x, y, width, height, radius; background=nothing, color=nothing, stroke_width=0)
-  path = Skia.sk_path_new()
-
-  # Create a rounded rectangle using Skia's built-in function
   rectref = Ref(Skia.sk_rect_t(flt(x), flt(y), flt(x + width), flt(y + height)))
   r = flt(radius)
-  Skia.sk_path_add_rounded_rect(path, rectref, r, r, Skia.SK_PATH_DIRECTION_CW)
   # A curve needs its edge pixels blended, or it shows steps. A square box stays sharp: two
   # that meet part way through a pixel would each blend it, and leave a faint line between them.
   smooth = r > 0
@@ -398,7 +523,7 @@ function rounded_rectangle(canvas, x, y, width, height, radius; background=nothi
     Skia.sk_paint_set_antialias(paint, smooth)
     Skia.sk_paint_set_color(paint, sk_color(background))
     Skia.sk_paint_set_style(paint, Skia.sk_paint_style_t(0)) # Fill
-    Skia.sk_canvas_draw_path(canvas, path, paint)
+    smooth ? Skia.sk_canvas_draw_round_rect(canvas, rectref, r, r, paint) : Skia.sk_canvas_draw_rect(canvas, rectref, paint)
     Skia.sk_paint_delete(paint)
   end
 
@@ -408,13 +533,12 @@ function rounded_rectangle(canvas, x, y, width, height, radius; background=nothi
     Skia.sk_paint_set_color(paint, sk_color(color))
     Skia.sk_paint_set_style(paint, Skia.sk_paint_style_t(1)) # Stroke
     Skia.sk_paint_set_stroke_width(paint, flt(stroke_width))
-    Skia.sk_canvas_draw_path(canvas, path, paint)
+    smooth ? Skia.sk_canvas_draw_round_rect(canvas, rectref, r, r, paint) : Skia.sk_canvas_draw_rect(canvas, rectref, paint)
     Skia.sk_paint_delete(paint)
   end
-
-  Skia.sk_path_delete(path)
 end
 
 rounded_rectangle(canvas, origin, size, radius; kwargs...) = rounded_rectangle(canvas, origin[1], origin[2], size[1], size[2], radius; kwargs...)
 
-export arc, drawing, path, rectangle, line, line_to, move_to, rounded_rectangle, text, measure_text, text_bounds, font_metrics, drop_buffer!
+export arc, drawing, path, rectangle, line, line_to, move_to, rounded_rectangle, text, measure_text, text_bounds, font_metrics, drop_buffer!,
+       gpu_cache_limit, set_gpu_cache_limit!, gpu_cache_usage, purge_gpu_cache!, deferred_gpu_cleanup!

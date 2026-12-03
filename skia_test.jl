@@ -2,11 +2,12 @@
 # Run it with `julia --project=. skia_test.jl`.
 @use Test: @test, @testset
 @use "./main" Window
-@use "./skia" drawing drop_buffer!
+@use "./skia" => SK
+@use "./skia" drawing drop_buffer! rounded_rectangle text
 @use Skia
 @use "github.com/jkroso/Font.jl/units" px
 @use GeometryBasics: Vec2
-@use Colors: ARGB32
+@use Colors: ARGB32, RGB
 @use Base64: base64decode
 
 const w = Window(title="skia test", size=Vec2{px}(400px, 300px))
@@ -61,4 +62,20 @@ const P3_ORANGE = base64decode("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAB
   v = reinterpret(UInt32, out[1, 1])
   # Copied as they are, the numbers would be (228,134,59), and the photo would look dull
   @test all(abs.(Int.((v >> 16 & 0xff, v >> 8 & 0xff, v & 0xff)) .- (243, 128, 32)) .<= 1)
+end
+
+@testset "rounded_rectangle and text draw cleanly without leaking blobs" begin
+  f = SK.SkiaFont(Skia.getDefaultFont(), 16px)
+  out = drawing((120, 60); scale=(1.0, 1.0)) do canvas, size
+    Skia.sk_canvas_clear(canvas, 0xffffffff)
+    rounded_rectangle(canvas, 4, 4, 112, 52, 8; background=RGB(0.95, 0.95, 0.95), color=RGB(0.2, 0.2, 0.2), stroke_width=2)
+    rounded_rectangle(canvas, 10, 10, 20, 20, 0; background=RGB(0.1, 0.4, 0.9))
+    for i in 1:100
+      text(canvas, (40, 36), f, RGB(0.0, 0.0, 0.0), "Hello $i")
+    end
+  end
+  # Square fill at (15, 15) is blue, rounded interior at (110, 50) is light grey, text area has dark pixels
+  px_blue = reinterpret(UInt32, out[16, 16])
+  @test (px_blue & 0xff) > 200 && ((px_blue >> 16) & 0xff) < 50
+  @test any(c -> ((reinterpret(UInt32, c) >> 16) & 0xff) < 80, out[20:42, 40:100])
 end

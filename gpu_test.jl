@@ -36,6 +36,8 @@ const ORANGE, BLUE = (255, 128, 0, 255), (32, 64, 224, 255)
 const frames = []
 "The picture of the window that macOS showed, after it went back to the CPU"
 const shown = Ref{Any}(nothing)
+"GPU resource cache checks captured while the window's GL context is live"
+const cache_checks = Ref{Any}(nothing)
 
 """
 The colour of a pixel of the PNG picture at `path`, at `fx` and `fy` of the
@@ -90,6 +92,18 @@ MiniFB.frame(w::Window) = begin
     SK.Skia.sk_canvas_clear(canvas, 0xffff8000)   # orange
     rectangle(canvas, 20, 20, 40, 40, background=RGB(BLUE[1:3] ./ 255...))   # a blue square near the top left
   end
+  if length(frames) == 1
+    default_limit = SK.gpu_cache_limit(w)
+    SK.set_gpu_cache_limit!(w, 16 * 1024 * 1024)
+    changed_limit = SK.gpu_cache_limit(w)
+    SK.set_gpu_cache_limit!(w, default_limit)
+    before_purge = SK.gpu_cache_usage(w)
+    g = SK.gpus[objectid(w)]
+    SK.deferred_gpu_cleanup!(g.context, 0)
+    SK.purge_gpu_cache!(w)
+    after_purge = SK.gpu_cache_usage(w)
+    cache_checks[] = (default_limit, changed_limit, before_purge, after_purge)
+  end
   push!(frames, (out, pixel(w, 150, 100), pixel(w, 40, 40), pixel(w, 40, 160)))
   length(frames) == 3 && ccall(:dispatch_after_f, Cvoid, (UInt64, Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}),
     ccall(:dispatch_time, UInt64, (UInt64, Int64), 0, 300_000_000), cglobal(:_dispatch_main_q), C_NULL,
@@ -110,6 +124,16 @@ end
 
 @testset "it lets go of what it drew with when it closes" begin
   @test isempty(SK.gpus)
+  @test isempty(SK.buffers)
+end
+
+@testset "the GPU resource cache is capped and purgeable" begin
+  @test cache_checks[] !== nothing
+  default_limit, changed_limit, before_purge, after_purge = cache_checks[]
+  @test default_limit == SK.gpu_cache_bytes[]
+  @test changed_limit == 16 * 1024 * 1024
+  @test before_purge.bytes >= 0 && before_purge.count >= 0
+  @test after_purge.bytes <= before_purge.bytes
 end
 
 @testset "a window that goes back to the CPU shows its picture" begin
