@@ -166,8 +166,9 @@ Screen(monitor::GLFW.Monitor=GLFW.GetPrimaryMonitor()) = begin
   width, height = mode.width, mode.height
   xpos, ypos = GLFW.GetMonitorPos(monitor)
   xscale, yscale = GLFW.GetMonitorContentScale(monitor)
+  sx, sy = Sys.iswindows() ? (xscale, yscale) : (1f0, 1f0)
   name = GLFW.GetMonitorName(monitor)
-  Screen(monitor, Vec2{px}(px(width), px(height)), Vec2{px}(px(xpos), px(ypos)), Vec2{Float32}(xscale, yscale), name)
+  Screen(monitor, Vec2{px}(px(width / sx), px(height / sy)), Vec2{px}(px(xpos / sx), px(ypos / sy)), Vec2{Float32}(xscale, yscale), name)
 end
 
 const default_cursor = Ref{Cursor}()
@@ -190,6 +191,9 @@ const default_cursor = Ref{Cursor}()
   ui::Any=nothing
 end
 
+"On Windows, GLFW window and cursor coordinates are physical pixels rather than logical points."
+win_scale(w::AbstractWindow) = Sys.iswindows() ? w.screen.content_scale : Vec2{Float32}(1f0, 1f0)
+
 Base.setproperty!(w::AbstractWindow, ::Field{:cursor}, cursor) = begin
   c = cursor isa GLFW.StandardCursorShape ? Cursor(cursor) : cursor
   setfield!(w, :cursor, c)
@@ -201,7 +205,10 @@ Base.setproperty!(w::AbstractWindow, ::Field{:position}, position) = begin
   position == w.position && return position
   invokelatest(onreposition, w, position)
   setfield!(w, :position, position)
-  isempty(w.glfw) || GLFW.SetWindowPos(w.glfw[1], int(position[1]), int(position[2]))
+  if !isempty(w.glfw)
+    sx, sy = win_scale(w)
+    GLFW.SetWindowPos(w.glfw[1], round(Int, flt(position[1]) * sx), round(Int, flt(position[2]) * sy))
+  end
   w.screen = getscreen(w)
   position
 end
@@ -210,7 +217,10 @@ Base.setproperty!(w::AbstractWindow, ::Field{:size}, size) = begin
   size == w.size && return size
   invokelatest(onresize, w, Vec2{px}(convert(px, size[1]), convert(px, size[2])))
   setfield!(w, :size, size)
-  isempty(w.glfw) || GLFW.SetWindowSize(w.glfw[1], int(size[1]), int(size[2]))
+  if !isempty(w.glfw)
+    sx, sy = win_scale(w)
+    GLFW.SetWindowSize(w.glfw[1], round(Int, flt(size[1]) * sx), round(Int, flt(size[2]) * sy))
+  end
   w.screen = getscreen(w)
   size
 end
@@ -531,11 +541,12 @@ end
 
 "Put window `w` on the screen, and tell it with `onopen`"
 show!(w::AbstractWindow) = begin
-  width, height = int.(w.size)
+  sx, sy = win_scale(w)
+  width, height = round(Int, flt(w.size[1]) * sx), round(Int, flt(w.size[2]) * sy)
   window = srgb!(GLFW.CreateWindow(width, height, w.title))
   GLFW.MakeContextCurrent(window)
   GLFW.SwapInterval(1)
-  GLFW.SetWindowPos(window, int.(w.position)...)
+  GLFW.SetWindowPos(window, round(Int, flt(w.position[1]) * sx), round(Int, flt(w.position[2]) * sy))
   glViewport(0, 0, GLFW.GetFramebufferSize(window)...)
   GLFW.ShowWindow(window)
 
@@ -611,7 +622,8 @@ show!(w::AbstractWindow) = begin
 
   GLFW.SetCursorPosCallback(window, function(window, x::Float64, y::Float64)
     stale!(w)
-    newpos = Vec2{px}(x, y)
+    sx, sy = win_scale(w)
+    newpos = Vec2{px}(x / sx, y / sy)
     invokelatest(onmouse, w, MouseMove(newpos, w))
     w.mouse = newpos
   end)
@@ -631,10 +643,15 @@ show!(w::AbstractWindow) = begin
 
   GLFW.SetWindowSizeCallback(window, function(_, width, height)
     stale!(w)
-    w.size = Vec2{px}(px(width), px(height))
+    sx, sy = win_scale(w)
+    w.size = Vec2{px}(px(width / sx), px(height / sy))
     draw_now!(w)
   end)
-  GLFW.SetWindowPosCallback(window, (_, x, y) -> (stale!(w); w.position = Vec2{px}(px(x), px(y))))
+  GLFW.SetWindowPosCallback(window, function(_, x, y)
+    stale!(w)
+    sx, sy = win_scale(w)
+    w.position = Vec2{px}(px(x / sx), px(y / sy))
+  end)
   GLFW.SetScrollCallback(window, (_, x, y) -> (stale!(w); invokelatest(onscroll, w, Vec2{px}(x, y))))
   GLFW.SetDropCallback(window, (_, paths) -> (stale!(w); invokelatest(onfiledrop, w, paths)))
 
@@ -646,8 +663,9 @@ show!(w::AbstractWindow) = begin
   # is drawn at the size asked for and squeezed into the smaller window, which
   # leaves out a row of pixels every so often, and text loses part of a letter.
   place, room = GLFW.GetWindowPos(window), GLFW.GetWindowSize(window)
-  w.position = Vec2{px}(px(place.x), px(place.y))
-  w.size = Vec2{px}(px(room.width), px(room.height))
+  sx, sy = win_scale(w)
+  w.position = Vec2{px}(px(place.x / sx), px(place.y / sy))
+  w.size = Vec2{px}(px(room.width / sx), px(room.height / sy))
   glViewport(0, 0, GLFW.GetFramebufferSize(window)...)
 
   isnothing(w.cursor) || GLFW.SetCursor(window, w.cursor.glfw)
