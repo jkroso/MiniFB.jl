@@ -65,6 +65,7 @@ To test if the user did a cmd+click you write:
 """
 
 const keymap = Dict(GLFW.KEY_ENTER => Keys.enter,
+                    GLFW.KEY_END => Keys._end,
                     GLFW.KEY_PAGE_UP => Keys.pageup,
                     GLFW.KEY_PAGE_DOWN => Keys.pagedown,
                     GLFW.KEY_CAPS_LOCK => Keys.capslock,
@@ -521,6 +522,22 @@ modifiers!(w::AbstractWindow, mods) =
 "Note that `key` is up in window `w`"
 release!(w::AbstractWindow, key) = (key in w.keys && (w.keys ⊻= key); nothing)
 
+"Handle a GLFW key callback for `w`, ignoring keys that `Keys` doesn't represent."
+handle_key!(w::AbstractWindow, keyenum::GLFW.Key, keycode::Int32, action::GLFW.Action, mods::Int32) = begin
+  stale!(w)
+  modifiers!(w, mods)
+  key = get(keymap, keyenum, nothing)
+  key === nothing && return nothing
+  if action == GLFW.RELEASE
+    release!(w, key)
+    invokelatest(onkey, w, KeyRelease{key}(keycode, w))
+  else
+    is_repeat = action == GLFW.REPEAT
+    is_repeat || (w.keys |= key)
+    invokelatest(onkey, w, KeyPress{key}(keycode, is_repeat, w))
+  end
+end
+
 """
 Tell macOS that the pixels in `window` are sRGB, the colour space of CSS colours,
 hex colours and most pictures. macOS then converts them for each screen, as
@@ -604,19 +621,7 @@ show!(w::AbstractWindow) = begin
     invokelatest(onbuffer_resize, w, (width, height))
   end)
 
-  GLFW.SetKeyCallback(window, function(window, keyenum, keycode, action, mods)
-    stale!(w)
-    key = convert(Keys, keyenum)
-    modifiers!(w, mods)
-    if action == GLFW.RELEASE
-      release!(w, key)
-      invokelatest(onkey, w, KeyRelease{key}(keycode, w))
-    else
-      is_repeat = action == GLFW.REPEAT
-      is_repeat || (w.keys |= key)
-      invokelatest(onkey, w, KeyPress{key}(keycode, is_repeat, w))
-    end
-  end)
+  GLFW.SetKeyCallback(window, (_, keyenum, keycode, action, mods) -> handle_key!(w, keyenum, keycode, action, mods))
 
   GLFW.SetCharCallback(window, (_, char) -> (stale!(w); invokelatest(ontype, w, Typed(Char(char), w))))
 
