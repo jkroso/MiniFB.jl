@@ -4,7 +4,7 @@
 @use Skia
 @use GLFW
 @use ModernGL: GLint, glBindFramebuffer, GL_FRAMEBUFFER, glGetFramebufferAttachmentParameteriv, GL_STENCIL,
-               GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE
+               GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE, glGetError, GL_NO_ERROR
 
 const Libdl = Base.Libc.Libdl
 
@@ -69,6 +69,7 @@ const room = Dict{UInt,Int}()
 draw_with_cpu(f::Function, w::AbstractWindow, args...) = begin
   scale = w.screen.content_scale
   x, y = int.(w.size)
+  (x <= 0 || y <= 0) && return Drawn()
   n = round(Int, x*scale[1]) * round(Int, y*scale[2])
   id = objectid(w)
   # A window that becomes much smaller gives the memory back
@@ -213,13 +214,15 @@ const gpus = Dict{UInt,GPU}()
 const use_gpu = Ref(true)
 "The windows that Skia couldn't draw with the graphics card, by `objectid`. They draw with the CPU."
 const no_gpu = Set{UInt}()
+"Why Skia couldn't draw each window in `no_gpu` with the graphics card, by `objectid`."
+const no_gpu_reason = Dict{UInt,String}()
 
 "How many bits of stencil the current window's framebuffer has"
 stencil_bits() = begin
   bits = Ref{GLint}(0)
   glBindFramebuffer(GL_FRAMEBUFFER, 0)
   glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_STENCIL, GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE, bits)
-  Int(bits[])
+  glGetError() == GL_NO_ERROR ? Int(bits[]) : 0
 end
 
 "Let go of the surface that Skia draws window `g` on, so it can make one for a new size"
@@ -230,21 +233,50 @@ free_surface!(g::GPU) = begin
   nothing
 end
 
+"Try to wrap framebuffer 0 in a Skia backend render target and surface, falling back across color space and stencil counts."
+make_gpu_surface!(g::GPU, size::Tuple{Int,Int}) = begin
+  info = Ref(Skia.gr_gl_framebufferinfo_t(0, 0x8058, false))   # framebuffer 0 is the window's own. 0x8058 is GL_RGBA8.
+  stencils = stencil_bits()
+  attempts = stencils > 0 ? ((stencils, srgb[]), (stencils, C_NULL), (0, C_NULL)) : ((0, srgb[]), (0, C_NULL))
+  for (sbits, cs) in attempts
+    free_surface!(g)
+    g.target = Skia.gr_backendrendertarget_new_gl(Cint(size[1]), Cint(size[2]), Cint(0), Cint(sbits), info)
+    g.target == C_NULL && continue
+    g.surface = Skia.sk_surface_new_backend_render_target(g.context, g.target, Skia.GR_SURFACE_ORIGIN_BOTTOM_LEFT,
+                                                           Skia.SK_COLOR_TYPE_RGBA_8888, cs, C_NULL)
+    if g.surface != C_NULL
+      g.size = size
+      return true
+    end
+  end
+  free_surface!(g)
+  false
+end
+
 """
 What Skia draws window `w` with on the graphics card, at the size it has now.
-Nothing when Skia can't. The window's OpenGL context must be the current one.
+Returns `:empty` when the framebuffer is 0×0 (e.g. minimized on Windows), or
+`nothing` when Skia can't use the graphics card. The window's OpenGL context
+must be the current one.
 """
 gpu!(w::AbstractWindow) = begin
   id = objectid(w)
   fb = GLFW.GetFramebufferSize(w.glfw[1])
   size = (Int(fb.width), Int(fb.height))
+  (size[1] <= 0 || size[2] <= 0) && return :empty
   g = get(gpus, id, nothing)
   if g === nothing
     interface = Skia.gr_glinterface_create_native_interface()
-    interface == C_NULL && return nothing
+    if interface == C_NULL
+      no_gpu_reason[id] = "gr_glinterface_create_native_interface returned NULL"
+      return nothing
+    end
     context = Skia.gr_direct_context_make_gl(interface)
     Skia.gr_glinterface_unref(interface)   # the context keeps its own reference
-    context == C_NULL && return nothing
+    if context == C_NULL
+      no_gpu_reason[id] = "gr_direct_context_make_gl returned NULL"
+      return nothing
+    end
     set_gpu_cache_limit!(context, gpu_cache_bytes[])
     g = gpus[id] = GPU(context, C_NULL, C_NULL, (0, 0), time())
   end
@@ -252,12 +284,10 @@ gpu!(w::AbstractWindow) = begin
     was_sized = g.size != (0, 0)
     free_surface!(g)
     was_sized && purge_gpu_cache!(g.context; scratch_only=true)
-    info = Ref(Skia.gr_gl_framebufferinfo_t(0, 0x8058, false))   # framebuffer 0 is the window's own. 0x8058 is GL_RGBA8.
-    g.target = Skia.gr_backendrendertarget_new_gl(Cint(size[1]), Cint(size[2]), Cint(0), Cint(stencil_bits()), info)
-    g.surface = Skia.sk_surface_new_backend_render_target(g.context, g.target, Skia.GR_SURFACE_ORIGIN_BOTTOM_LEFT,
-                                                           Skia.SK_COLOR_TYPE_RGBA_8888, srgb[], C_NULL)
-    g.surface == C_NULL && return nothing
-    g.size = size
+    if !make_gpu_surface!(g, size)
+      no_gpu_reason[id] = "sk_surface_new_backend_render_target returned NULL for $(size)"
+      return nothing
+    end
   end
   g
 end
@@ -290,6 +320,7 @@ end
 drop_gpu!(w::AbstractWindow) = begin
   drop_buffer!(w)
   delete!(no_gpu, objectid(w))
+  delete!(no_gpu_reason, objectid(w))
   g = pop!(gpus, objectid(w), nothing)
   g === nothing && return
   free_surface!(g)
@@ -310,10 +341,18 @@ drawing(f::Function, w::AbstractWindow, args...) = begin
     g = try
       gpu!(w)
     catch e
+      no_gpu_reason[id] = sprint(showerror, e)
       @warn "Skia couldn't draw the window with the graphics card, so it draws it with the CPU" exception=(e, catch_backtrace())
       nothing
     end
-    g === nothing ? push!(no_gpu, id) : return draw_with_gpu(f, g, w, args...)
+    g === :empty && return Drawn()
+    if g === nothing
+      reason = get(no_gpu_reason, id, "unknown reason")
+      @warn "Skia couldn't draw the window with the graphics card ($reason), so it draws it with the CPU"
+      push!(no_gpu, id)
+    else
+      return draw_with_gpu(f, g, w, args...)
+    end
   end
   draw_with_cpu(f, w, args...)
 end
@@ -426,6 +465,7 @@ const srgb = Ref{Ptr{Skia.sk_color_space_t}}(C_NULL)
 function __init__()
   empty!(gpus)
   empty!(no_gpu)
+  empty!(no_gpu_reason)
   empty!(buffers)
   empty!(room)
   fontmgr[] = Skia.sk_fontmgr_ref_default()

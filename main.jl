@@ -193,13 +193,55 @@ const default_cursor = Ref{Cursor}()
 end
 
 "On Windows, GLFW window and cursor coordinates are physical pixels rather than logical points."
-win_scale(w::AbstractWindow) = Sys.iswindows() ? w.screen.content_scale : Vec2{Float32}(1f0, 1f0)
+win_scale(w::AbstractWindow; windows::Bool=Sys.iswindows()) = windows ? w.screen.content_scale : Vec2{Float32}(1f0, 1f0)
+
+"Convert a GLFW cursor position `(x, y)` into logical pixels using `scale`."
+logical_pos(x::Real, y::Real, scale) = Vec2{px}(px(x / scale[1]), px(y / scale[2]))
+
+"The cursor's position in logical pixels relative to window `w`."
+cursor_pos(w::AbstractWindow) = logical_pos(GLFW.GetCursorPos(w.glfw[1])..., win_scale(w))
+
+"The usable area of `monitor` in GLFW screen coordinates (excluding taskbar/menu bar)."
+monitor_workarea(monitor::GLFW.Monitor) = begin
+  x, y, w, h = Ref{Cint}(0), Ref{Cint}(0), Ref{Cint}(0), Ref{Cint}(0)
+  monitor.handle != C_NULL &&
+    ccall((:glfwGetMonitorWorkarea, GLFW.libglfw), Cvoid,
+          (Ptr{Cvoid}, Ref{Cint}, Ref{Cint}, Ref{Cint}, Ref{Cint}), monitor.handle, x, y, w, h)
+  (x=Int(x[]), y=Int(y[]), width=Int(w[]), height=Int(h[]))
+end
+
+"Physical client-area `(x, y)` for placing a newly opened window so its title bar stays on screen on Windows."
+initial_pos(pos, frame, work, scale; windows::Bool=Sys.iswindows()) = begin
+  x, y = round(Int, flt(pos[1]) * scale[1]), round(Int, flt(pos[2]) * scale[2])
+  windows || return (x, y)
+  # On Windows, GLFW.SetWindowPos positions the client area, so (0, 0) shoves the title bar above the screen.
+  min_x, min_y = work.x + frame.left, work.y + frame.top
+  (pos[1] == 0px && pos[2] == 0px) ? (min_x, min_y) : (x, max(y, min_y))
+end
 
 Base.setproperty!(w::AbstractWindow, ::Field{:cursor}, cursor) = begin
   c = cursor isa GLFW.StandardCursorShape ? Cursor(cursor) : cursor
   setfield!(w, :cursor, c)
   GLFW.SetCursor(w.glfw[1], c.glfw)
   cursor
+end
+
+"Update `w.position` from GLFW without echoing `GLFW.SetWindowPos` back."
+sync_position!(w::AbstractWindow, position) = begin
+  position == w.position && return position
+  invokelatest(onreposition, w, position)
+  setfield!(w, :position, position)
+  w.screen = getscreen(w)
+  position
+end
+
+"Update `w.size` from GLFW without echoing `GLFW.SetWindowSize` back."
+sync_size!(w::AbstractWindow, size) = begin
+  size == w.size && return size
+  invokelatest(onresize, w, Vec2{px}(convert(px, size[1]), convert(px, size[2])))
+  setfield!(w, :size, size)
+  w.screen = getscreen(w)
+  size
 end
 
 Base.setproperty!(w::AbstractWindow, ::Field{:position}, position) = begin
@@ -563,7 +605,10 @@ show!(w::AbstractWindow) = begin
   window = srgb!(GLFW.CreateWindow(width, height, w.title))
   GLFW.MakeContextCurrent(window)
   GLFW.SwapInterval(1)
-  GLFW.SetWindowPos(window, round(Int, flt(w.position[1]) * sx), round(Int, flt(w.position[2]) * sy))
+  frame = GLFW.GetWindowFrameSize(window)
+  work = monitor_workarea(w.screen.monitor)
+  px_x, px_y = initial_pos(w.position, frame, work, (sx, sy))
+  GLFW.SetWindowPos(window, px_x, px_y)
   glViewport(0, 0, GLFW.GetFramebufferSize(window)...)
   GLFW.ShowWindow(window)
 
@@ -627,8 +672,7 @@ show!(w::AbstractWindow) = begin
 
   GLFW.SetCursorPosCallback(window, function(window, x::Float64, y::Float64)
     stale!(w)
-    sx, sy = win_scale(w)
-    newpos = Vec2{px}(x / sx, y / sy)
+    newpos = logical_pos(x, y, win_scale(w))
     invokelatest(onmouse, w, MouseMove(newpos, w))
     w.mouse = newpos
   end)
@@ -649,13 +693,21 @@ show!(w::AbstractWindow) = begin
   GLFW.SetWindowSizeCallback(window, function(_, width, height)
     stale!(w)
     sx, sy = win_scale(w)
-    w.size = Vec2{px}(px(width / sx), px(height / sy))
+    sync_size!(w, Vec2{px}(px(width / sx), px(height / sy)))
     draw_now!(w)
   end)
   GLFW.SetWindowPosCallback(window, function(_, x, y)
     stale!(w)
     sx, sy = win_scale(w)
-    w.position = Vec2{px}(px(x / sx), px(y / sy))
+    sync_position!(w, Vec2{px}(px(x / sx), px(y / sy)))
+  end)
+  GLFW.SetWindowContentScaleCallback(window, function(_, xscale, yscale)
+    stale!(w)
+    s = w.screen
+    w.screen = Screen(s.monitor, s.size, s.position, Vec2{Float32}(xscale, yscale), s.name)
+    room = GLFW.GetWindowSize(window)
+    sx, sy = win_scale(w)
+    sync_size!(w, Vec2{px}(px(room.width / sx), px(room.height / sy)))
   end)
   GLFW.SetScrollCallback(window, (_, x, y) -> (stale!(w); invokelatest(onscroll, w, Vec2{px}(x, y))))
   GLFW.SetDropCallback(window, (_, paths) -> (stale!(w); invokelatest(onfiledrop, w, paths)))
@@ -669,8 +721,8 @@ show!(w::AbstractWindow) = begin
   # leaves out a row of pixels every so often, and text loses part of a letter.
   place, room = GLFW.GetWindowPos(window), GLFW.GetWindowSize(window)
   sx, sy = win_scale(w)
-  w.position = Vec2{px}(px(place.x / sx), px(place.y / sy))
-  w.size = Vec2{px}(px(room.width / sx), px(room.height / sy))
+  sync_position!(w, Vec2{px}(px(place.x / sx), px(place.y / sy)))
+  sync_size!(w, Vec2{px}(px(room.width / sx), px(room.height / sy)))
   glViewport(0, 0, GLFW.GetFramebufferSize(window)...)
 
   isnothing(w.cursor) || GLFW.SetCursor(window, w.cursor.glfw)
@@ -796,7 +848,15 @@ function getscreen(w::AbstractWindow)
 
   win_pos = w.position
   win_size = w.size
+  cur = w.screen
+  if cur.monitor.handle != C_NULL &&
+     win_pos[1] >= cur.position[1] && win_pos[2] >= cur.position[2] &&
+     win_pos[1] + win_size[1] <= cur.position[1] + cur.size[1] &&
+     win_pos[2] + win_size[2] <= cur.position[2] + cur.size[2]
+    return cur
+  end
   screens = [Screen(m) for m in GLFW.GetMonitors()]
+  isempty(screens) && return cur
 
   maxoverlap, i = findmax(screens) do screen
     left = max(win_pos[1], screen.position[1])
@@ -809,4 +869,4 @@ function getscreen(w::AbstractWindow)
 end
 
 export Window, AbstractWindow, frame, redraw, onkey, KeyPress, KeyRelease, Keys, MouseMove, Typed, ontype, onopen, onclose, onmouse, onresize,
-       onreposition, Cursor, Screen, stale!, front!
+       onreposition, Cursor, Screen, stale!, front!, win_scale, cursor_pos
