@@ -706,6 +706,7 @@ function __init__()
   _fill_paint[] = C_NULL
   _stroke_paint[] = C_NULL
   empty!(_textblob_cache)
+  empty!(_textwidth_cache)
   current_gpu_ctx[] = C_NULL
   fontmgr[] = Skia.sk_fontmgr_ref_default()
   srgb[] = Skia.sk_colorspace_new_srgb()
@@ -784,8 +785,28 @@ function text(canvas, pos, font, color, str)
   nothing
 end
 
+const _textwidth_cache = Dict{Tuple{UInt,String},Tuple{Float32,SkiaFont}}()
+const TEXTWIDTH_CACHE_MAX = 8192
+
+function measure_width(font::SkiaFont, str::Union{String,SubString{String}})::Float32
+  isempty(str) && return 0f0
+  if Threads.threadid() == 1
+    s = str isa String ? str : String(str)
+    key = (UInt(font.raw), s)
+    hit = get(_textwidth_cache, key, nothing)
+    hit !== nothing && return hit[1]
+    length(_textwidth_cache) >= TEXTWIDTH_CACHE_MAX && empty!(_textwidth_cache)
+    w = GC.@preserve s Skia.sk_font_measure_text(font.raw, pointer(s), UInt64(ncodeunits(s)), Skia.SK_TEXT_ENCODING_UTF8, C_NULL, C_NULL)
+    _textwidth_cache[key] = (w, font)
+    return w
+  end
+  GC.@preserve str Skia.sk_font_measure_text(font.raw, pointer(str), UInt64(ncodeunits(str)), Skia.SK_TEXT_ENCODING_UTF8, C_NULL, C_NULL)
+end
+
+measure_width(font::SkiaFont, str::AbstractString)::Float32 = measure_width(font, String(str))
+
 function measure_text(font::SkiaFont, str::AbstractString)
-  text_width = Skia.sk_font_measure_text(font.raw, pointer(str), UInt64(ncodeunits(str)), Skia.SK_TEXT_ENCODING_UTF8, C_NULL, C_NULL)
+  text_width = measure_width(font, str)
   (;descent, ascent) = font.metrics
   return (text_width, descent - ascent)
 end
@@ -841,5 +862,5 @@ end
 
 rounded_rectangle(canvas, origin, size, radius; kwargs...) = rounded_rectangle(canvas, origin[1], origin[2], size[1], size[2], radius; kwargs...)
 
-export arc, drawing, path, rectangle, line, line_to, move_to, rounded_rectangle, text, measure_text, text_bounds, font_metrics, drop_buffer!, invalidate_surface!,
+export arc, drawing, path, rectangle, line, line_to, move_to, rounded_rectangle, text, measure_text, measure_width, text_bounds, font_metrics, drop_buffer!, invalidate_surface!,
        with_fill_paint, with_stroke_paint, current_gpu_ctx, gpu_cache_limit, set_gpu_cache_limit!, gpu_cache_usage, purge_gpu_cache!, deferred_gpu_cleanup!
