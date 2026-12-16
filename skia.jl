@@ -20,34 +20,174 @@ end
 
 sk_color(s::String) = sk_color(parse(RGBA{Colors.N0f8}, s))
 
+const copy_sampling = Ref(Skia.sk_sampling_options_t(0, false, Skia.sk_cubic_resampler_t(0f0, 0f0),
+                                                     Skia.SK_FILTER_MODE_NEAREST, Skia.SK_MIPMAP_MODE_NONE))
+const src_paint = Ref{Ptr{Skia.sk_paint_t}}(C_NULL)
+const current_gpu_ctx = Ref{Ptr{Skia.gr_direct_context_t}}(C_NULL)
+
+copy_paint() = begin
+  p = src_paint[]
+  if p == C_NULL
+    p = Skia.sk_paint_new()
+    Skia.sk_paint_set_blend_mode(p, Skia.SK_BLEND_MODE_SRC)
+    src_paint[] = p
+  end
+  p
+end
+
+"Shift a device-pixel rectangle `(x0, y0, w, h)` by `(dx, dy)` in-place inside a row-major BGRA `buffer`."
+function blit_cpu_rect!(buffer::Vector{UInt32}, stride::Int, height::Int, x0::Int, y0::Int, w::Int, h::Int, dx::Int, dy::Int)
+  (dx == 0 && dy == 0) && return
+  rx0 = max(0, x0)
+  ry0 = max(0, y0)
+  rx1 = min(stride, x0 + w)
+  ry1 = min(height, y0 + h)
+  rw, rh = rx1 - rx0, ry1 - ry0
+  cw, ch = rw - abs(dx), rh - abs(dy)
+  (cw <= 0 || ch <= 0) && return
+  sx = dx >= 0 ? rx0 : rx0 - dx
+  sy = dy >= 0 ? ry0 : ry0 - dy
+  tx = dx >= 0 ? rx0 + dx : rx0
+  ty = dy >= 0 ? ry0 + dy : ry0
+  nbytes = Csize_t(cw * 4)
+  GC.@preserve buffer begin
+    base = pointer(buffer)
+    if dy <= 0
+      for r in 0:(ch - 1)
+        src = base + ((sy + r) * stride + sx) * 4
+        dst = base + ((ty + r) * stride + tx) * 4
+        ccall(:memmove, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t), dst, src, nbytes)
+      end
+    else
+      for r in (ch - 1):-1:0
+        src = base + ((sy + r) * stride + sx) * 4
+        dst = base + ((ty + r) * stride + tx) * 4
+        ccall(:memmove, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t), dst, src, nbytes)
+      end
+    end
+  end
+  nothing
+end
+
+"Shift a device-pixel rectangle inside a GPU Skia surface using a GPU-to-GPU snapshot copy."
+function blit_gpu_rect!(surface::Ptr{Skia.sk_surface_t}, canvas::Ptr{Skia.sk_canvas_t}, fb_w::Int, fb_h::Int,
+                        x0::Int, y0::Int, w::Int, h::Int, dx::Int, dy::Int)
+  (dx == 0 && dy == 0) && return false
+  rx0, ry0 = max(0, x0), max(0, y0)
+  rx1, ry1 = min(fb_w, x0 + w), min(fb_h, y0 + h)
+  cw, ch = (rx1 - rx0) - abs(dx), (ry1 - ry0) - abs(dy)
+  (cw <= 0 || ch <= 0) && return true
+  snap = Skia.sk_surface_make_image_snapshot(surface)
+  snap == C_NULL && return false
+  sx = dx >= 0 ? rx0 : rx0 - dx
+  sy = dy >= 0 ? ry0 : ry0 - dy
+  tx = dx >= 0 ? rx0 + dx : rx0
+  ty = dy >= 0 ? ry0 + dy : ry0
+  src = Ref(Skia.sk_rect_t(Float32(sx), Float32(sy), Float32(sx + cw), Float32(sy + ch)))
+  dst = Ref(Skia.sk_rect_t(Float32(tx), Float32(ty), Float32(tx + cw), Float32(ty + ch)))
+  Skia.sk_canvas_draw_image_rect(canvas, snap, src, dst, copy_sampling, copy_paint(), Skia.SRC_RECT_CONSTRAINT_FAST)
+  Skia.sk_image_unref(snap)
+  true
+end
+
+"Clip `canvas` (in device pixels) to the outward-snapped union of logical `dirty` rects. Returns false if all rects are empty."
+function clip_dirty!(canvas::Ptr{Skia.sk_canvas_t}, dirty::Vector{NTuple{4,Float64}}, scalex::Float64, scaley::Float64, fb_w::Int, fb_h::Int)
+  n = length(dirty)
+  n == 0 && return false
+  if n == 1
+    rx, ry, rw, rh = @inbounds dirty[1]
+    px0 = max(0, floor(Int, rx * scalex))
+    py0 = max(0, floor(Int, ry * scaley))
+    px1 = min(fb_w, ceil(Int, (rx + rw) * scalex))
+    py1 = min(fb_h, ceil(Int, (ry + rh) * scaley))
+    (px1 > px0 && py1 > py0) || return false
+    r = Ref(Skia.sk_rect_t(Float32(px0), Float32(py0), Float32(px1), Float32(py1)))
+    Skia.sk_canvas_clip_rect_with_operation(canvas, r, Skia.SK_CLIP_OP_INTERSECT, false)
+    return true
+  end
+  p = Skia.sk_path_new()
+  any_nonempty = false
+  for (rx, ry, rw, rh) in dirty
+    px0 = max(0, floor(Int, rx * scalex))
+    py0 = max(0, floor(Int, ry * scaley))
+    px1 = min(fb_w, ceil(Int, (rx + rw) * scalex))
+    py1 = min(fb_h, ceil(Int, (ry + rh) * scaley))
+    (px1 > px0 && py1 > py0) || continue
+    r = Ref(Skia.sk_rect_t(Float32(px0), Float32(py0), Float32(px1), Float32(py1)))
+    Skia.sk_path_add_rect(p, r, Skia.SK_PATH_DIRECTION_CW)
+    any_nonempty = true
+  end
+  any_nonempty && Skia.sk_canvas_clip_path_with_operation(canvas, p, Skia.SK_CLIP_OP_INTERSECT, false)
+  Skia.sk_path_delete(p)
+  any_nonempty
+end
+
+"Parse logical `scroll_blit = (vx, vy, vw, vh, dx, dy)` into exact device pixels, or nothing if non-integer shift."
+function device_scroll_blit(scroll_blit, scalex::Float64, scaley::Float64)
+  scroll_blit === nothing && return nothing
+  vx, vy, vw, vh, dx, dy = scroll_blit
+  fdx, fdy = dx * scalex, dy * scaley
+  (abs(fdx - round(fdx)) > 1e-3 || abs(fdy - round(fdy)) > 1e-3) && return nothing
+  # Also require viewport edges to land cleanly on device pixels
+  fx0, fy0 = vx * scalex, vy * scaley
+  fx1, fy1 = (vx + vw) * scalex, (vy + vh) * scaley
+  (abs(fx0 - round(fx0)) > 1e-3 || abs(fy0 - round(fy0)) > 1e-3 ||
+   abs(fx1 - round(fx1)) > 1e-3 || abs(fy1 - round(fy1)) > 1e-3) && return nothing
+  px0, py0, px1, py1 = round(Int, fx0), round(Int, fy0), round(Int, fx1), round(Int, fy1)
+  (px0, py0, px1 - px0, py1 - py0, round(Int, fdx), round(Int, fdy))
+end
+
 """
 Draw with Skia and return the pixels. `f(canvas, size, args...)` does the
 drawing. Give it `pixels`, a buffer of the right length from an earlier call,
-and it draws into that rather than making a new one.
+and it draws into that rather than making a new one. With `dirty` and
+`retained=true`, only the dirty rectangles are cleared and redrawn on top of
+the retained pixels (after an optional `scroll_blit` shift).
 """
-function drawing(f::Function, size, args..., ; scale=(2.0, 2.0), pixels=nothing)
+function drawing(f::Function, size, args...; scale=(2.0, 2.0), pixels=nothing,
+                 dirty=nothing, scroll_blit=nothing, retained::Bool=false)
   (scalex, scaley) = scale
   x,y = int.(size)
   scaledx = round(Int, x*scalex)
   scaledy = round(Int, y*scaley)
   reuse = pixels !== nothing && length(pixels) == scaledx * scaledy
   buffer = reuse ? pixels : zeros(UInt32, scaledx * scaledy)
+  partial = reuse && retained && dirty !== nothing
 
-  # Create image info. BGRA bytes read as a little-endian UInt32 are 0xAARRGGBB,
-  # which is the layout of ARGB32
-  info = Ref(Skia.sk_image_info_t(srgb[], Skia.SK_COLOR_TYPE_BGRA_8888, Skia.sk_alpha_type_t(1), scaledx, scaledy))
+  if partial
+    sb = device_scroll_blit(scroll_blit, Float64(scalex), Float64(scaley))
+    if scroll_blit !== nothing && sb === nothing
+      partial = false
+    elseif sb !== nothing
+      blit_cpu_rect!(buffer, scaledx, scaledy, sb...)
+    end
+  end
 
-  # `pointer_from_objref` doesn't keep `info` alive, and newer Julia versions
-  # elide the Ref entirely, so Skia would read garbage without the preserve
-  GC.@preserve info buffer begin
-    # Skia draws straight into `buffer`, so there's nothing to copy out afterwards
-    surface = Skia.sk_surface_make_raster_direct(pointer_from_objref(info), pointer(buffer), Csize_t(scaledx * 4), C_NULL)
-    surface == C_NULL && error("Skia could not create a $(scaledx)×$(scaledy) surface")
-    canvas = Skia.sk_surface_get_canvas(surface)
-    reuse && Skia.sk_canvas_clear(canvas, 0x00000000)
-    Skia.sk_canvas_scale(canvas, Float32(scalex), Float32(scaley))
-    invokelatest(f, canvas, size, args...)
-    Skia.sk_surface_unref(surface)
+  if !(partial && isempty(dirty))
+    # Create image info. BGRA bytes read as a little-endian UInt32 are 0xAARRGGBB,
+    # which is the layout of ARGB32
+    info = Ref(Skia.sk_image_info_t(srgb[], Skia.SK_COLOR_TYPE_BGRA_8888, Skia.sk_alpha_type_t(1), scaledx, scaledy))
+
+    # `pointer_from_objref` doesn't keep `info` alive, and newer Julia versions
+    # elide the Ref entirely, so Skia would read garbage without the preserve
+    GC.@preserve info buffer begin
+      # Skia draws straight into `buffer`, so there's nothing to copy out afterwards
+      surface = Skia.sk_surface_make_raster_direct(pointer_from_objref(info), pointer(buffer), Csize_t(scaledx * 4), C_NULL)
+      surface == C_NULL && error("Skia could not create a $(scaledx)×$(scaledy) surface")
+      canvas = Skia.sk_surface_get_canvas(surface)
+      if partial
+        if clip_dirty!(canvas, dirty, Float64(scalex), Float64(scaley), scaledx, scaledy)
+          Skia.sk_canvas_clear(canvas, 0x00000000)
+          Skia.sk_canvas_scale(canvas, Float32(scalex), Float32(scaley))
+          invokelatest(f, canvas, size, args...)
+        end
+      else
+        reuse && Skia.sk_canvas_clear(canvas, 0x00000000)
+        Skia.sk_canvas_scale(canvas, Float32(scalex), Float32(scaley))
+        invokelatest(f, canvas, size, args...)
+      end
+      Skia.sk_surface_unref(surface)
+    end
   end
 
   # Convert to ARGB32 format compatible with MiniFB
@@ -64,25 +204,42 @@ const buffers = Dict{UInt,Vector{UInt32}}()
 # So a buffer has room for a window a quarter bigger. It changes size within
 # that room without new memory.
 const room = Dict{UInt,Int}()
+# Device-pixel dimensions of each window's retained CPU buffer that holds a valid last frame.
+const cpu_valid = Dict{UInt,Tuple{Int,Int}}()
 
 "Draw window `w` with the CPU, into a buffer that it keeps from frame to frame, and return the pixels"
-draw_with_cpu(f::Function, w::AbstractWindow, args...) = begin
+draw_with_cpu(f::Function, w::AbstractWindow, args...; dirty=nothing, scroll_blit=nothing) = begin
   scale = w.screen.content_scale
   x, y = int.(w.size)
   (x <= 0 || y <= 0) && return Drawn()
-  n = round(Int, x*scale[1]) * round(Int, y*scale[2])
+  scaledx = round(Int, x * scale[1])
+  scaledy = round(Int, y * scale[2])
+  n = scaledx * scaledy
   id = objectid(w)
   # A window that becomes much smaller gives the memory back
   if n > get(room, id, 0) || n < room[id] ÷ 2
     room[id] = n + n ÷ 4
     buffers[id] = sizehint!(UInt32[], room[id])
+    delete!(cpu_valid, id)
   end
   buffer = resize!(buffers[id], n)
-  drawing(f, w.size, args..., scale=scale, pixels=buffer)
+  retained = get(cpu_valid, id, (0, 0)) == (scaledx, scaledy)
+  out = drawing(f, w.size, args...; scale=scale, pixels=buffer, dirty=dirty, scroll_blit=scroll_blit, retained=retained)
+  cpu_valid[id] = (scaledx, scaledy)
+  out
 end
 
 "Give back the buffer that window `w` was drawn into. A window that has closed doesn't need it."
-drop_buffer!(w::AbstractWindow) = (delete!(buffers, objectid(w)); delete!(room, objectid(w)); nothing)
+drop_buffer!(w::AbstractWindow) = (delete!(buffers, objectid(w)); delete!(room, objectid(w)); delete!(cpu_valid, objectid(w)); nothing)
+
+"Mark window `w`'s retained CPU/GPU backing surface invalid so the next frame repaints in full."
+invalidate_surface!(w::AbstractWindow) = begin
+  id = objectid(w)
+  delete!(cpu_valid, id)
+  g = get(gpus, id, nothing)
+  g === nothing || (g.retained_valid = false)
+  nothing
+end
 
 # --- drawing with the graphics card ------------------------------------------
 #
@@ -96,8 +253,10 @@ mutable struct GPU
   context::Ptr{Skia.gr_direct_context_t}
   target::Ptr{Skia.gr_backendrendertarget_t}
   surface::Ptr{Skia.sk_surface_t}
-  size::Tuple{Int,Int}   # of the window's framebuffer, in the screen's pixels
-  last_cleanup::Float64  # time() of the last deferred GPU cache sweep
+  retained::Ptr{Skia.sk_surface_t}   # GPU-resident retained backing surface for dirty-rect & scroll-blit compositing
+  retained_valid::Bool
+  size::Tuple{Int,Int}               # of the window's framebuffer, in the screen's pixels
+  last_cleanup::Float64              # time() of the last deferred GPU cache sweep
 end
 
 # Skia's C wrapper doesn't expose GrDirectContext's resource cache controls, so
@@ -227,9 +386,10 @@ end
 
 "Let go of the surface that Skia draws window `g` on, so it can make one for a new size"
 free_surface!(g::GPU) = begin
+  g.retained == C_NULL || Skia.sk_surface_unref(g.retained)
   g.surface == C_NULL || Skia.sk_surface_unref(g.surface)
   g.target == C_NULL || Skia.gr_backendrendertarget_delete(g.target)
-  g.surface, g.target, g.size = C_NULL, C_NULL, (0, 0)
+  g.retained, g.retained_valid, g.surface, g.target, g.size = C_NULL, false, C_NULL, C_NULL, (0, 0)
   nothing
 end
 
@@ -245,6 +405,8 @@ make_gpu_surface!(g::GPU, size::Tuple{Int,Int}) = begin
     g.surface = Skia.sk_surface_new_backend_render_target(g.context, g.target, Skia.GR_SURFACE_ORIGIN_BOTTOM_LEFT,
                                                            Skia.SK_COLOR_TYPE_RGBA_8888, cs, C_NULL)
     if g.surface != C_NULL
+      g.retained = Skia.sk_surface_make_surface(g.surface, Int32(size[1]), Int32(size[2]))
+      g.retained_valid = false
       g.size = size
       return true
     end
@@ -278,7 +440,7 @@ gpu!(w::AbstractWindow) = begin
       return nothing
     end
     set_gpu_cache_limit!(context, gpu_cache_bytes[])
-    g = gpus[id] = GPU(context, C_NULL, C_NULL, (0, 0), time())
+    g = gpus[id] = GPU(context, C_NULL, C_NULL, C_NULL, false, (0, 0), time())
   end
   if g.size != size
     was_sized = g.size != (0, 0)
@@ -293,20 +455,52 @@ gpu!(w::AbstractWindow) = begin
 end
 
 "Draw window `w` with Skia on the graphics card, with `f(canvas, size, args...)`"
-draw_with_gpu(f::Function, g::GPU, w::AbstractWindow, args...) = begin
+draw_with_gpu(f::Function, g::GPU, w::AbstractWindow, args...; dirty=nothing, scroll_blit=nothing) = begin
   # MiniFB used OpenGL since Skia last drew, so Skia can't trust what it thinks is set
   Skia.gr_direct_context_reset(g.context)
-  canvas = Skia.sk_surface_get_canvas(g.surface)
+  use_retained = g.retained != C_NULL
+  target = use_retained ? g.retained : g.surface
+  canvas = Skia.sk_surface_get_canvas(target)
+  scale = w.screen.content_scale
+  scalex, scaley = Float64(scale[1]), Float64(scale[2])
+  fb_w, fb_h = g.size
+  partial = use_retained && g.retained_valid && dirty !== nothing
   saves = Skia.sk_canvas_get_save_count(canvas)
   Skia.sk_canvas_save(canvas)
+  prev_ctx = current_gpu_ctx[]
+  current_gpu_ctx[] = g.context
   try
-    Skia.sk_canvas_clear(canvas, 0x00000000)
-    scale = w.screen.content_scale
-    Skia.sk_canvas_scale(canvas, Float32(scale[1]), Float32(scale[2]))
-    invokelatest(f, canvas, w.size, args...)
+    if partial
+      sb = device_scroll_blit(scroll_blit, scalex, scaley)
+      if scroll_blit !== nothing && (sb === nothing || !blit_gpu_rect!(target, canvas, fb_w, fb_h, sb...))
+        partial = false
+      end
+    end
+    if partial
+      if !isempty(dirty) && clip_dirty!(canvas, dirty, scalex, scaley, fb_w, fb_h)
+        Skia.sk_canvas_clear(canvas, 0x00000000)
+        Skia.sk_canvas_scale(canvas, Float32(scalex), Float32(scaley))
+        invokelatest(f, canvas, w.size, args...)
+      end
+    else
+      Skia.sk_canvas_clear(canvas, 0x00000000)
+      Skia.sk_canvas_scale(canvas, Float32(scalex), Float32(scaley))
+      invokelatest(f, canvas, w.size, args...)
+      use_retained && (g.retained_valid = true)
+    end
   finally
+    current_gpu_ctx[] = prev_ctx
     # The canvas lasts from frame to frame, so it mustn't keep this frame's scale or clip
     Skia.sk_canvas_restore_to_count(canvas, saves)
+    if use_retained
+      snap = Skia.sk_surface_make_image_snapshot(g.retained)
+      if snap != C_NULL
+        fb_canvas = Skia.sk_surface_get_canvas(g.surface)
+        r = Ref(Skia.sk_rect_t(0f0, 0f0, Float32(fb_w), Float32(fb_h)))
+        Skia.sk_canvas_draw_image_rect(fb_canvas, snap, r, r, copy_sampling, copy_paint(), Skia.SRC_RECT_CONSTRAINT_FAST)
+        Skia.sk_image_unref(snap)
+      end
+    end
     Skia.gr_direct_context_flush_and_submit(g.context, false)
     now = time()
     if now - g.last_cleanup >= GPU_CLEANUP_INTERVAL
@@ -334,7 +528,7 @@ Draw window `w` with `f(canvas, size, args...)`. A window that's on the screen
 draws with the graphics card, and this returns `Drawn()`. Otherwise it draws
 with the CPU and returns the pixels.
 """
-drawing(f::Function, w::AbstractWindow, args...) = begin
+drawing(f::Function, w::AbstractWindow, args...; dirty=nothing, scroll_blit=nothing) = begin
   id = objectid(w)
   if use_gpu[] && isopen(w) && !(id in no_gpu)
     GLFW.MakeContextCurrent(w.glfw[1])
@@ -351,10 +545,10 @@ drawing(f::Function, w::AbstractWindow, args...) = begin
       @warn "Skia couldn't draw the window with the graphics card ($reason), so it draws it with the CPU"
       push!(no_gpu, id)
     else
-      return draw_with_gpu(f, g, w, args...)
+      return draw_with_gpu(f, g, w, args...; dirty=dirty, scroll_blit=scroll_blit)
     end
   end
-  draw_with_cpu(f, w, args...)
+  draw_with_cpu(f, w, args...; dirty=dirty, scroll_blit=scroll_blit)
 end
 
 function rectangle(canvas, left, top, w, h; background=nothing, stroke=nothing, border=0)
@@ -468,6 +662,9 @@ function __init__()
   empty!(no_gpu_reason)
   empty!(buffers)
   empty!(room)
+  empty!(cpu_valid)
+  src_paint[] = C_NULL
+  current_gpu_ctx[] = C_NULL
   fontmgr[] = Skia.sk_fontmgr_ref_default()
   srgb[] = Skia.sk_colorspace_new_srgb()
   use_gpu[] = get(ENV, "MINIFB_GPU", "1") != "0"
@@ -581,5 +778,5 @@ end
 
 rounded_rectangle(canvas, origin, size, radius; kwargs...) = rounded_rectangle(canvas, origin[1], origin[2], size[1], size[2], radius; kwargs...)
 
-export arc, drawing, path, rectangle, line, line_to, move_to, rounded_rectangle, text, measure_text, text_bounds, font_metrics, drop_buffer!,
-       gpu_cache_limit, set_gpu_cache_limit!, gpu_cache_usage, purge_gpu_cache!, deferred_gpu_cleanup!
+export arc, drawing, path, rectangle, line, line_to, move_to, rounded_rectangle, text, measure_text, text_bounds, font_metrics, drop_buffer!, invalidate_surface!,
+       current_gpu_ctx, gpu_cache_limit, set_gpu_cache_limit!, gpu_cache_usage, purge_gpu_cache!, deferred_gpu_cleanup!

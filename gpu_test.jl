@@ -38,6 +38,9 @@ const frames = []
 const shown = Ref{Any}(nothing)
 "GPU resource cache checks captured while the window's GL context is live"
 const cache_checks = Ref{Any}(nothing)
+"GPU retained surface dirty-rect & scroll-blit checks"
+const retained_checks = Ref{Any}(nothing)
+const GREEN = (32, 200, 64, 255)
 
 """
 The colour of a pixel of the PNG picture at `path`, at `fx` and `fy` of the
@@ -103,6 +106,28 @@ MiniFB.frame(w::Window) = begin
     SK.purge_gpu_cache!(w)
     after_purge = SK.gpu_cache_usage(w)
     cache_checks[] = (default_limit, changed_limit, before_purge, after_purge)
+    # Test GPU retained surface: partial dirty-rect + GPU scroll-blit, then restore full scene
+    has_retained = g.retained != C_NULL
+    # 1) Partial dirty repaint: paint green at (200, 20, 40, 40) while preserving blue at (20, 20)
+    drawing(w; dirty=[(200.0, 20.0, 40.0, 40.0)]) do canvas, size
+      rectangle(canvas, 200, 20, 40, 40, background=RGB(GREEN[1:3] ./ 255...))
+    end
+    px_blue_after_dirty = pixel(w, 40, 40)
+    px_green_after_dirty = pixel(w, 220, 40)
+    # 2) GPU scroll-blit: shift (0, 0, 100, 180) down by dy = 50px, repainting exposed top strip orange
+    drawing(w; dirty=[(0.0, 0.0, 100.0, 50.0)], scroll_blit=(0.0, 0.0, 100.0, 180.0, 0.0, 50.0)) do canvas, size
+      rectangle(canvas, 0, 0, 100, 50, background=RGB(ORANGE[1:3] ./ 255...))
+    end
+    px_top_after_blit = pixel(w, 40, 40)      # exposed top strip -> orange
+    px_shifted_after_blit = pixel(w, 40, 90)  # shifted blue square (20+50..60+50) -> blue
+    px_green_after_blit = pixel(w, 220, 40)   # outside scroll rect -> still green
+    retained_checks[] = (has_retained, px_blue_after_dirty, px_green_after_dirty,
+                         px_top_after_blit, px_shifted_after_blit, px_green_after_blit)
+    # Restore scene for frame 2 expectations
+    out = drawing(w) do canvas, size
+      SK.Skia.sk_canvas_clear(canvas, 0xffff8000)
+      rectangle(canvas, 20, 20, 40, 40, background=RGB(BLUE[1:3] ./ 255...))
+    end
   end
   push!(frames, (out, pixel(w, 150, 100), pixel(w, 40, 40), pixel(w, 40, 160)))
   length(frames) == 3 && ccall(:dispatch_after_f, Cvoid, (UInt64, Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}),
@@ -134,6 +159,17 @@ end
   @test changed_limit == 16 * 1024 * 1024
   @test before_purge.bytes >= 0 && before_purge.count >= 0
   @test after_purge.bytes <= before_purge.bytes
+end
+
+@testset "GPU retained surface supports dirty-rect and scroll-blit" begin
+  @test retained_checks[] !== nothing
+  has_retained, b_dirty, g_dirty, t_blit, s_blit, g_blit = retained_checks[]
+  @test has_retained
+  @test b_dirty == BLUE
+  @test g_dirty == GREEN
+  @test t_blit == ORANGE
+  @test s_blit == BLUE
+  @test g_blit == GREEN
 end
 
 @testset "a window that goes back to the CPU shows its picture" begin

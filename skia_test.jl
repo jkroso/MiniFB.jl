@@ -3,7 +3,7 @@
 @use Test: @test, @testset
 @use "./main" Window
 @use "./skia" => SK
-@use "./skia" drawing drop_buffer! rounded_rectangle text
+@use "./skia" drawing drop_buffer! invalidate_surface! rounded_rectangle rectangle text
 @use Skia
 @use "github.com/jkroso/Font.jl/units" px
 @use GeometryBasics: Vec2
@@ -78,4 +78,50 @@ end
   px_blue = reinterpret(UInt32, out[16, 16])
   @test (px_blue & 0xff) > 200 && ((px_blue >> 16) & 0xff) < 50
   @test any(c -> ((reinterpret(UInt32, c) >> 16) & 0xff) < 80, out[20:42, 40:100])
+end
+
+@testset "CPU retained buffer dirty-rect and scroll-blit match full redraw" begin
+  w2 = Window(title="dirty test", size=Vec2{px}(200px, 160px))
+  calls = Ref(0)
+  draw_scene(canvas, size, offset, accent) = begin
+    calls[] += 1
+    Skia.sk_canvas_clear(canvas, 0xffffffff)
+    for k in 0:12
+      y = k * 20 - offset
+      col = iseven(k) ? RGB(0.15, 0.35, 0.85) : RGB(0.85, 0.25, 0.2)
+      rectangle(canvas, 10, y, 140, 14, background=col)
+    end
+    rectangle(canvas, 160, 10, 20, 20, background=accent)
+  end
+  # Initial full paint
+  img0 = drawing(w2) do c, s
+    draw_scene(c, s, 0, RGB(0.1, 0.8, 0.2))
+  end
+  @test calls[] == 1
+  # Empty dirty skips Skia callback and preserves retained buffer
+  img_idle = drawing(w2; dirty=NTuple{4,Float64}[]) do c, s
+    draw_scene(c, s, 0, RGB(0.9, 0.1, 0.9))
+  end
+  @test calls[] == 1
+  @test img_idle == img0
+  # Partial dirty repaints only the accent box and matches full redraw
+  img_dirty = copy(drawing(w2; dirty=[(158.0, 8.0, 24.0, 24.0)]) do c, s
+    draw_scene(c, s, 0, RGB(0.9, 0.6, 0.0))
+  end)
+  @test calls[] == 2
+  invalidate_surface!(w2)
+  img_full_accent = copy(drawing(w2) do c, s
+    draw_scene(c, s, 0, RGB(0.9, 0.6, 0.0))
+  end)
+  @test img_dirty == img_full_accent
+  # Scroll-blit down by 20px (content shifts up by dy = -20) + exposed strip at bottom
+  img_scroll = copy(drawing(w2; dirty=[(0.0, 140.0, 155.0, 20.0)], scroll_blit=(0.0, 0.0, 155.0, 160.0, 0.0, -20.0)) do c, s
+    draw_scene(c, s, 20, RGB(0.9, 0.6, 0.0))
+  end)
+  invalidate_surface!(w2)
+  img_full_scroll = copy(drawing(w2) do c, s
+    draw_scene(c, s, 20, RGB(0.9, 0.6, 0.0))
+  end)
+  @test img_scroll == img_full_scroll
+  drop_buffer!(w2)
 end
