@@ -551,24 +551,70 @@ drawing(f::Function, w::AbstractWindow, args...; dirty=nothing, scroll_blit=noth
   draw_with_cpu(f, w, args...; dirty=dirty, scroll_blit=scroll_blit)
 end
 
+const _fill_paint = Ref{Ptr{Skia.sk_paint_t}}(C_NULL)
+const _stroke_paint = Ref{Ptr{Skia.sk_paint_t}}(C_NULL)
+
+@inline function with_fill_paint(f, color, aa::Bool=true)
+  if Threads.threadid() == 1
+    p = _fill_paint[]
+    if p == C_NULL
+      p = Skia.sk_paint_new()
+      Skia.sk_paint_set_style(p, Skia.SK_PAINT_STYLE_FILL)
+      _fill_paint[] = p
+    end
+    Skia.sk_paint_set_antialias(p, aa)
+    Skia.sk_paint_set_color(p, sk_color(color))
+    return f(p)
+  end
+  p = Skia.sk_paint_new()
+  Skia.sk_paint_set_style(p, Skia.SK_PAINT_STYLE_FILL)
+  Skia.sk_paint_set_antialias(p, aa)
+  Skia.sk_paint_set_color(p, sk_color(color))
+  try
+    return f(p)
+  finally
+    Skia.sk_paint_delete(p)
+  end
+end
+
+@inline function with_stroke_paint(f, color, width, aa::Bool=true)
+  if Threads.threadid() == 1
+    p = _stroke_paint[]
+    if p == C_NULL
+      p = Skia.sk_paint_new()
+      Skia.sk_paint_set_style(p, Skia.SK_PAINT_STYLE_STROKE)
+      _stroke_paint[] = p
+    end
+    Skia.sk_paint_set_antialias(p, aa)
+    Skia.sk_paint_set_color(p, sk_color(color))
+    Skia.sk_paint_set_stroke_width(p, flt(width))
+    return f(p)
+  end
+  p = Skia.sk_paint_new()
+  Skia.sk_paint_set_style(p, Skia.SK_PAINT_STYLE_STROKE)
+  Skia.sk_paint_set_antialias(p, aa)
+  Skia.sk_paint_set_color(p, sk_color(color))
+  Skia.sk_paint_set_stroke_width(p, flt(width))
+  try
+    return f(p)
+  finally
+    Skia.sk_paint_delete(p)
+  end
+end
+
 function rectangle(canvas, left, top, w, h; background=nothing, stroke=nothing, border=0)
   rectref = Ref(Skia.sk_rect_t(flt(left), flt(top), flt(left + w), flt(top + h)))
 
   if !isnothing(background)
-    paint = Skia.sk_paint_new()
-    Skia.sk_paint_set_color(paint, sk_color(background))
-    Skia.sk_paint_set_style(paint, Skia.sk_paint_style_t(0)) # Fill
-    Skia.sk_canvas_draw_rect(canvas, rectref, paint)
-    Skia.sk_paint_delete(paint)
+    with_fill_paint(background, false) do paint
+      Skia.sk_canvas_draw_rect(canvas, rectref, paint)
+    end
   end
 
   if !isnothing(stroke)
-    paint = Skia.sk_paint_new()
-    Skia.sk_paint_set_color(paint, sk_color(stroke))
-    Skia.sk_paint_set_style(paint, Skia.sk_paint_style_t(1)) # Stroke
-    Skia.sk_paint_set_stroke_width(paint, flt(border))
-    Skia.sk_canvas_draw_rect(canvas, rectref, paint)
-    Skia.sk_paint_delete(paint)
+    with_stroke_paint(stroke, border, false) do paint
+      Skia.sk_canvas_draw_rect(canvas, rectref, paint)
+    end
   end
 end
 
@@ -622,22 +668,15 @@ function path(f::Function, canvas; close=false, background=nothing, color=nothin
   close && Skia.sk_path_close(path)
 
   if !isnothing(background)
-    paint = Skia.sk_paint_new()
-    Skia.sk_paint_set_antialias(paint, smooth)
-    Skia.sk_paint_set_color(paint, sk_color(background))
-    Skia.sk_paint_set_style(paint, Skia.sk_paint_style_t(0)) # Fill
-    Skia.sk_canvas_draw_path(canvas, path, paint)
-    Skia.sk_paint_delete(paint)
+    with_fill_paint(background, smooth) do paint
+      Skia.sk_canvas_draw_path(canvas, path, paint)
+    end
   end
 
   if !isnothing(color)
-    paint = Skia.sk_paint_new()
-    Skia.sk_paint_set_antialias(paint, smooth)
-    Skia.sk_paint_set_color(paint, sk_color(color))
-    Skia.sk_paint_set_style(paint, Skia.sk_paint_style_t(1)) # Stroke
-    Skia.sk_paint_set_stroke_width(paint, flt(width))
-    Skia.sk_canvas_draw_path(canvas, path, paint)
-    Skia.sk_paint_delete(paint)
+    with_stroke_paint(color, width, smooth) do paint
+      Skia.sk_canvas_draw_path(canvas, path, paint)
+    end
   end
 
   Skia.sk_path_delete(path)
@@ -664,6 +703,9 @@ function __init__()
   empty!(room)
   empty!(cpu_valid)
   src_paint[] = C_NULL
+  _fill_paint[] = C_NULL
+  _stroke_paint[] = C_NULL
+  empty!(_textblob_cache)
   current_gpu_ctx[] = C_NULL
   fontmgr[] = Skia.sk_fontmgr_ref_default()
   srgb[] = Skia.sk_colorspace_new_srgb()
@@ -678,9 +720,21 @@ mutable struct SkiaFont
   slant::Skia.sk_font_style_slant_t
   size::Float32
   raw::Ptr{Skia.sk_font_t}
+  metrics::NamedTuple{(:ascent,:descent,:capHeight,:xHeight),NTuple{4,Float64}}
 end
 
 cleanup(f::SkiaFont) = Skia.sk_font_delete(f.raw)
+
+function _font_metrics(raw::Ptr{Skia.sk_font_t})
+  m = Ref{Skia.sk_font_metrics_t}()
+  Skia.sk_font_get_metrics(raw, m)
+  mm_val = m[]
+  (ascent=Float64(mm_val.ascent), descent=Float64(mm_val.descent),
+   capHeight=Float64(mm_val.capHeight), xHeight=Float64(mm_val.xHeight))
+end
+
+SkiaFont(family::String, weight::Skia.sk_font_style_weight_t, slant::Skia.sk_font_style_slant_t, size::Float32, raw::Ptr{Skia.sk_font_t}) =
+  SkiaFont(family, weight, slant, size, raw, _font_metrics(raw))
 
 function SkiaFont(family=Skia.getDefaultFont(), size=5mm, weight=Skia.SK_FONT_STYLE_WEIGHT_NORMAL, slant=Skia.SK_FONT_STYLE_SLANT_UPRIGHT)
   fontStyle = Skia.sk_fontstyle_new(Int32(weight), Int32(Skia.SK_FONT_STYLE_WIDTH_NORMAL), slant)
@@ -689,40 +743,56 @@ function SkiaFont(family=Skia.getDefaultFont(), size=5mm, weight=Skia.SK_FONT_ST
   size = flt(size)
   skfont = Skia.sk_font_new_with_values(typeface, size, 1.0f0, 0.0f0)
   typeface == C_NULL || Skia.sk_typeface_unref(typeface)
-  f = SkiaFont(family, weight, slant, size, skfont)
+  f = SkiaFont(family, weight, slant, size, skfont, _font_metrics(skfont))
   finalizer(cleanup, f)
   f
 end
 
+mutable struct TextBlobHandle
+  raw::Ptr{Skia.sk_text_blob_t}
+  font::SkiaFont   # keep SkiaFont alive so `UInt(font.raw)` cannot be recycled while cached
+end
+
+const _textblob_cache = Dict{Tuple{UInt,String},TextBlobHandle}()
+const TEXTBLOB_CACHE_MAX = 4096
+
+function cached_textblob(font::SkiaFont, s::String)
+  if Threads.threadid() == 1
+    key = (UInt(font.raw), s)
+    hit = get(_textblob_cache, key, nothing)
+    hit !== nothing && return hit
+    length(_textblob_cache) >= TEXTBLOB_CACHE_MAX && empty!(_textblob_cache)
+    raw = GC.@preserve s Skia.sk_textblob_make_from_text(pointer(s), Csize_t(ncodeunits(s)), font.raw, Skia.SK_TEXT_ENCODING_UTF8)
+    h = TextBlobHandle(raw, font)
+    finalizer(x -> (x.raw == C_NULL || (Skia.sk_textblob_unref(x.raw); x.raw = C_NULL)), h)
+    _textblob_cache[key] = h
+    return h
+  end
+  raw = GC.@preserve s Skia.sk_textblob_make_from_text(pointer(s), Csize_t(ncodeunits(s)), font.raw, Skia.SK_TEXT_ENCODING_UTF8)
+  h = TextBlobHandle(raw, font)
+  finalizer(x -> (x.raw == C_NULL || (Skia.sk_textblob_unref(x.raw); x.raw = C_NULL)), h)
+  h
+end
+
 function text(canvas, pos, font, color, str)
-  paint = Skia.sk_paint_new()
-  Skia.sk_paint_set_antialias(paint, true)
-  Skia.sk_paint_set_color(paint, sk_color(color))
-  Skia.sk_paint_set_style(paint, Skia.SK_PAINT_STYLE_FILL)
-  s = String(str)
-  blob = GC.@preserve s Skia.sk_textblob_make_from_text(pointer(s), Csize_t(ncodeunits(s)), font.raw, Skia.SK_TEXT_ENCODING_UTF8)
-  Skia.sk_canvas_draw_text_blob(canvas, blob, flt(pos[1]), flt(pos[2]), paint)
-  Skia.sk_textblob_unref(blob)
-  Skia.sk_paint_delete(paint)
+  s = str isa String ? str : String(str)
+  isempty(s) && return nothing
+  h = cached_textblob(font, s)
+  with_fill_paint(color, true) do paint
+    GC.@preserve h Skia.sk_canvas_draw_text_blob(canvas, h.raw, flt(pos[1]), flt(pos[2]), paint)
+  end
+  nothing
 end
 
 function measure_text(font::SkiaFont, str::AbstractString)
   text_width = Skia.sk_font_measure_text(font.raw, pointer(str), UInt64(ncodeunits(str)), Skia.SK_TEXT_ENCODING_UTF8, C_NULL, C_NULL)
-  metrics = Ref{Skia.sk_font_metrics_t}()
-  Skia.sk_font_get_metrics(font.raw, metrics)
-  (;descent, ascent)= metrics[]
+  (;descent, ascent) = font.metrics
   return (text_width, descent - ascent)
 end
 
 "Vertical font metrics from Skia, in the same units as `font.size`. `ascent` is
 negative (above baseline), `descent` is positive (below baseline)."
-function font_metrics(font::SkiaFont)
-  m = Ref{Skia.sk_font_metrics_t}()
-  Skia.sk_font_get_metrics(font.raw, m)
-  metrics = m[]
-  (ascent=Float64(metrics.ascent), descent=Float64(metrics.descent),
-   capHeight=Float64(metrics.capHeight), xHeight=Float64(metrics.xHeight))
-end
+font_metrics(font::SkiaFont) = font.metrics
 
 "Tight visual bounds of `str` rendered with `font`. Coordinates are relative
 to the draw position passed to `text()` — i.e. baseline at y=0, glyph origin at
@@ -757,26 +827,19 @@ function rounded_rectangle(canvas, x, y, width, height, radius; background=nothi
   smooth = r > 0
 
   if !isnothing(background)
-    paint = Skia.sk_paint_new()
-    Skia.sk_paint_set_antialias(paint, smooth)
-    Skia.sk_paint_set_color(paint, sk_color(background))
-    Skia.sk_paint_set_style(paint, Skia.sk_paint_style_t(0)) # Fill
-    smooth ? Skia.sk_canvas_draw_round_rect(canvas, rectref, r, r, paint) : Skia.sk_canvas_draw_rect(canvas, rectref, paint)
-    Skia.sk_paint_delete(paint)
+    with_fill_paint(background, smooth) do paint
+      smooth ? Skia.sk_canvas_draw_round_rect(canvas, rectref, r, r, paint) : Skia.sk_canvas_draw_rect(canvas, rectref, paint)
+    end
   end
 
   if !isnothing(color)
-    paint = Skia.sk_paint_new()
-    Skia.sk_paint_set_antialias(paint, smooth)
-    Skia.sk_paint_set_color(paint, sk_color(color))
-    Skia.sk_paint_set_style(paint, Skia.sk_paint_style_t(1)) # Stroke
-    Skia.sk_paint_set_stroke_width(paint, flt(stroke_width))
-    smooth ? Skia.sk_canvas_draw_round_rect(canvas, rectref, r, r, paint) : Skia.sk_canvas_draw_rect(canvas, rectref, paint)
-    Skia.sk_paint_delete(paint)
+    with_stroke_paint(color, stroke_width, smooth) do paint
+      smooth ? Skia.sk_canvas_draw_round_rect(canvas, rectref, r, r, paint) : Skia.sk_canvas_draw_rect(canvas, rectref, paint)
+    end
   end
 end
 
 rounded_rectangle(canvas, origin, size, radius; kwargs...) = rounded_rectangle(canvas, origin[1], origin[2], size[1], size[2], radius; kwargs...)
 
 export arc, drawing, path, rectangle, line, line_to, move_to, rounded_rectangle, text, measure_text, text_bounds, font_metrics, drop_buffer!, invalidate_surface!,
-       current_gpu_ctx, gpu_cache_limit, set_gpu_cache_limit!, gpu_cache_usage, purge_gpu_cache!, deferred_gpu_cleanup!
+       with_fill_paint, with_stroke_paint, current_gpu_ctx, gpu_cache_limit, set_gpu_cache_limit!, gpu_cache_usage, purge_gpu_cache!, deferred_gpu_cleanup!
