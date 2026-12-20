@@ -368,7 +368,8 @@ frame(w) = nothing
 #   - its `wake` time has passed
 #   - `stale!` was called for it
 #   - the loop woke and none of those is true of any window, as it does after
-#     `GLFW.PostEmptyEvent()`. Then every window is drawn.
+#     `GLFW.PostEmptyEvent()` or `wake!()`. Then every window is drawn.
+# A window that's drawn only because its `wake` time passed is `on_time`.
 # So a window isn't drawn again each time the mouse moves over another one.
 # A window that gets a new size while the loop waits is drawn then, by
 # `draw_now!`, since the wait lasts as long as the user drags its edge. When
@@ -392,6 +393,27 @@ const looping = Ref(false)
 "Say that window `w` shows something old, so the loop draws it again on its next turn"
 stale!(w::AbstractWindow) = (push!(stale, objectid(w)); nothing)
 
+"The windows that the loop draws only because their `wake` time has passed, by `objectid`"
+const timed = Set{UInt}()
+"Set by `wake!`, on any thread: something changed that no window was told of"
+const woken = Threads.Atomic{Bool}(false)
+
+"""
+True while the loop draws window `w` only because its `wake` time has passed:
+it got no input, nothing called `stale!` or `wake!`, and it isn't animating.
+The window's app can then draw only what changes with time.
+"""
+on_time(w::AbstractWindow) = objectid(w) in timed
+
+"""
+Wake the loop, from any thread, as `GLFW.PostEmptyEvent()` does, and say that
+something changed that no window knows of. Then each window draws all of
+itself, and none of them is drawn `on_time`. A wake straight from GLFW can come
+as a window's `wake` time passes, and that window would only draw what changes
+with time.
+"""
+wake!() = (woken[] = true; GLFW.is_initialized() && GLFW.PostEmptyEvent(); nothing)
+
 "True while window `w` is on the screen"
 Base.isopen(w::AbstractWindow) = !isempty(w.glfw)
 
@@ -414,12 +436,19 @@ Base.open(w::AbstractWindow) = begin
       end
       isempty(windows) && break
       due = to_draw()
+      woke = Threads.atomic_xchg!(woken, false)
       for w in copy(windows)
         if GLFW.WindowShouldClose(w.glfw[1])
           shut!(w)
         elseif any(o -> o === w, due)
-          delete!(stale, objectid(w))
-          draw!(w)
+          id = objectid(w)
+          !woke && !w.animating && !(id in stale) && overdue(w) && push!(timed, id)
+          delete!(stale, id)
+          try
+            draw!(w)
+          finally
+            delete!(timed, id)
+          end
         end
       end
       yield()
