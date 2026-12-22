@@ -627,6 +627,42 @@ srgb!(window::GLFW.Window) = begin
   window
 end
 
+"""
+macOS calls this when something other than the app's own menu asks the app to
+quit: the Dock, a script, or a Mac that's restarting. It closes every window,
+and `open` returns once they have closed.
+"""
+quit_asked(self::Ptr{Cvoid}, cmd::Ptr{Cvoid}, event::Ptr{Cvoid}, reply::Ptr{Cvoid})::Cvoid = begin
+  foreach(close, windows)
+  wake!()
+  nothing
+end
+
+"""
+Have macOS call `quit_asked`. Without this GLFW marks each window to close, but
+answers that the app won't quit, and macOS then stops the restart.
+"""
+listen_for_quit!() = begin
+  Sys.isapple() || return nothing
+  sel(name) = ccall(:sel_registerName, Ptr{Cvoid}, (Cstring,), name)
+  cls(name) = ccall(:objc_getClass, Ptr{Cvoid}, (Cstring,), name)
+  msg(obj, name) = ccall(:objc_msgSend, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}), obj, sel(name))
+  class = cls("MiniFBQuitListener")
+  new = class == C_NULL
+  if new
+    class = ccall(:objc_allocateClassPair, Ptr{Cvoid}, (Ptr{Cvoid}, Cstring, Csize_t), cls("NSObject"), "MiniFBQuitListener", 0)
+    ccall(:objc_registerClassPair, Cvoid, (Ptr{Cvoid},), class)
+  end
+  # The class outlives this file when the file is loaded again, so give it the function as it is now
+  ccall(:class_replaceMethod, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}, Cstring), class, sel("quit:reply:"),
+        @cfunction(quit_asked, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid})), "v@:@@")
+  # The class and event are the four letter codes 'aevt' and 'quit'
+  new && ccall(:objc_msgSend, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}, UInt32, UInt32),
+               msg(cls("NSAppleEventManager"), "sharedAppleEventManager"), sel("setEventHandler:andSelector:forEventClass:andEventID:"),
+               msg(msg(class, "alloc"), "init"), sel("quit:reply:"), 0x61657674, 0x71756974)
+  nothing
+end
+
 "Put window `w` on the screen, and tell it with `onopen`"
 show!(w::AbstractWindow) = begin
   sx, sy = win_scale(w)
@@ -740,6 +776,9 @@ show!(w::AbstractWindow) = begin
   end)
   GLFW.SetScrollCallback(window, (_, x, y) -> (stale!(w); invokelatest(onscroll, w, Vec2{px}(x, y))))
   GLFW.SetDropCallback(window, (_, paths) -> (stale!(w); invokelatest(onfiledrop, w, paths)))
+  # Quit in the app's menu asks each window to close, and isn't input that ends the loop's wait
+  GLFW.SetWindowCloseCallback(window, _ -> wake!())
+  listen_for_quit!()
 
   w.glfw = [window, texture, shaderProgram, VAO, VBO, EBO]
 
