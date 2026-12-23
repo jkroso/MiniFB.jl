@@ -734,8 +734,18 @@ function _font_metrics(raw::Ptr{Skia.sk_font_t})
    capHeight=Float64(mm_val.capHeight), xHeight=Float64(mm_val.xHeight))
 end
 
-SkiaFont(family::String, weight::Skia.sk_font_style_weight_t, slant::Skia.sk_font_style_slant_t, size::Float32, raw::Ptr{Skia.sk_font_t}) =
+"""
+How fonts made from now on are hinted: one of Skia's `SK_FONT_HINTING_*`, or
+nothing for Skia's own choice. On a Mac, Skia draws letters thicker than a
+browser does, and `SK_FONT_HINTING_NONE` draws them as a browser does. An app
+sets it before it makes its first font.
+"""
+const font_hinting = Ref{Union{Nothing,Skia.sk_font_hinting_t}}(nothing)
+
+SkiaFont(family::String, weight::Skia.sk_font_style_weight_t, slant::Skia.sk_font_style_slant_t, size::Float32, raw::Ptr{Skia.sk_font_t}) = begin
+  font_hinting[] === nothing || Skia.sk_font_set_hinting(raw, font_hinting[])
   SkiaFont(family, weight, slant, size, raw, _font_metrics(raw))
+end
 
 function SkiaFont(family=Skia.getDefaultFont(), size=5mm, weight=Skia.SK_FONT_STYLE_WEIGHT_NORMAL, slant=Skia.SK_FONT_STYLE_SLANT_UPRIGHT)
   fontStyle = Skia.sk_fontstyle_new(Int32(weight), Int32(Skia.SK_FONT_STYLE_WIDTH_NORMAL), slant)
@@ -744,7 +754,7 @@ function SkiaFont(family=Skia.getDefaultFont(), size=5mm, weight=Skia.SK_FONT_ST
   size = flt(size)
   skfont = Skia.sk_font_new_with_values(typeface, size, 1.0f0, 0.0f0)
   typeface == C_NULL || Skia.sk_typeface_unref(typeface)
-  f = SkiaFont(family, weight, slant, size, skfont, _font_metrics(skfont))
+  f = SkiaFont(family, weight, slant, size, skfont)
   finalizer(cleanup, f)
   f
 end

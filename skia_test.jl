@@ -80,6 +80,22 @@ end
   @test any(c -> ((reinterpret(UInt32, c) >> 16) & 0xff) < 80, out[20:42, 40:100])
 end
 
+@testset "font_hinting changes only the fonts made after it's set" begin
+  made() = SK.SkiaFont(Skia.getDefaultFont(), 16px)
+  # The pixels of some words, which are the same when the hinting is
+  drawn(f) = copy(drawing((120, 30); scale=(1.0, 1.0)) do canvas, size
+    Skia.sk_canvas_clear(canvas, 0xffffffff)
+    text(canvas, (4, 20), f, RGB(0.0, 0.0, 0.0), "Hamburgefons")
+  end)
+  ink(image) = sum(c -> 255 - Int((reinterpret(UInt32, c) >> 16) & 0xff), image)
+  usual = made()
+  SK.font_hinting[] = Skia.SK_FONT_HINTING_NONE
+  light = made()
+  SK.font_hinting[] = nothing
+  @test drawn(made()) == drawn(usual)
+  Sys.isapple() && @test ink(drawn(light)) < ink(drawn(usual))
+end
+
 @testset "CPU retained buffer dirty-rect and scroll-blit match full redraw" begin
   w2 = Window(title="dirty test", size=Vec2{px}(200px, 160px))
   calls = Ref(0)
