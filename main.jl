@@ -331,6 +331,13 @@ to the window so it can be negative in either x or y direction
 onmouse(w::AbstractWindow, event::MouseMove) = w.focus !== nothing ? onmouse(w.focus, event) : nothing
 onmouse(target, event) = nothing
 
+"""
+Called when the mouse leaves the window, or another window comes to the front,
+after which macOS doesn't say where the mouse is. While a button is held, as in
+a drag, it waits until the button comes up outside the window.
+"""
+onmouseleave(window) = nothing
+
 "Called with each character the user types, as a `Typed`"
 ontype(w::AbstractWindow, event::Typed) = w.focus !== nothing ? ontype(w.focus, event) : nothing
 ontype(target, event) = nothing
@@ -593,6 +600,17 @@ modifiers!(w::AbstractWindow, mods) =
 "Note that `key` is up in window `w`"
 release!(w::AbstractWindow, key) = (key in w.keys && (w.keys ⊻= key); nothing)
 
+"True when `pos` is inside window `w`"
+over_window(w::AbstractWindow, pos) = 0px <= pos[1] < w.size[1] && 0px <= pos[2] < w.size[2]
+
+"Tell window `w` that the mouse has left it, unless a button is held"
+mouse_left!(w::AbstractWindow) = begin
+  any(in(w.keys), (Keys.mouse_left, Keys.mouse_right, Keys.mouse_middle)) && return nothing
+  stale!(w)
+  invokelatest(onmouseleave, w)
+  nothing
+end
+
 "Handle a GLFW key callback for `w`, ignoring keys that `Keys` doesn't represent."
 handle_key!(w::AbstractWindow, keyenum::GLFW.Key, keycode::Int32, action::GLFW.Action, mods::Int32) = begin
   stale!(w)
@@ -742,6 +760,9 @@ show!(w::AbstractWindow) = begin
     w.mouse = newpos
   end)
 
+  GLFW.SetCursorEnterCallback(window, (_, entered) -> entered || mouse_left!(w))
+  GLFW.SetWindowFocusCallback(window, (_, front) -> front || mouse_left!(w))
+
   GLFW.SetMouseButtonCallback(window, function(window, button, action, mods)
     stale!(w)
     key = convert(Keys, button)
@@ -752,6 +773,8 @@ show!(w::AbstractWindow) = begin
     else
       release!(w, key)
       invokelatest(onkey, w, KeyRelease{key}(0, w))
+      # The end of a drag that left the window
+      over_window(w, w.mouse) || mouse_left!(w)
     end
   end)
 
@@ -936,5 +959,5 @@ function getscreen(w::AbstractWindow)
   screens[i]
 end
 
-export Window, AbstractWindow, frame, redraw, onkey, KeyPress, KeyRelease, Keys, MouseMove, Typed, ontype, onopen, onclose, onmouse, onresize,
+export Window, AbstractWindow, frame, redraw, onkey, KeyPress, KeyRelease, Keys, MouseMove, Typed, ontype, onopen, onclose, onmouse, onmouseleave, onresize,
        onreposition, Cursor, Screen, stale!, front!, win_scale, cursor_pos
