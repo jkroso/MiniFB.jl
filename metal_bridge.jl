@@ -67,18 +67,24 @@ const SYMBOL_NAMES = (
   :minifb_metal_deferred_cleanup,
 )
 
-const cached_handle = Ref{Ptr{Cvoid}}(C_NULL)
-const cached_path = Ref{Union{Nothing,String}}(nothing)
-const cached_syms = Ref{Union{Nothing,Symbols}}(nothing)
+const cached = Ref{Union{Nothing,Tuple{String,Ptr{Cvoid},Symbols}}}(nothing)
+const cached_offscreen_ctx = Ref{Ptr{Skia.gr_direct_context_t}}(C_NULL)
+const RESOLVE_LOCK = ReentrantLock()
+const OFFSCREEN_LOCK = ReentrantLock()
 
 function reset!()
-  cached_handle[] = C_NULL
-  cached_path[] = nothing
-  cached_syms[] = nothing
+  lock(RESOLVE_LOCK) do
+    cached[] = nothing
+    cached_offscreen_ctx[] = Ptr{Skia.gr_direct_context_t}(C_NULL)
+  end
   nothing
 end
 
-__init__() = reset!()
+__init__() = begin
+  cached[] = nothing
+  cached_offscreen_ctx[] = Ptr{Skia.gr_direct_context_t}(C_NULL)
+  nothing
+end
 
 function library()
   Sys.isapple() || return nothing
@@ -88,28 +94,33 @@ function library()
   Base.pkgversion(Skia.Skia_jll) == SKIA_VERSION || return nothing
   env = get(ENV, "MINIFB_METAL_LIB", "")
   isempty(env) || return env
-  cached = joinpath(homedir(), ".cache", "minifb", "skia-metal", LIBRARY)
-  isfile(cached) ? cached : normpath(@__DIR__, "build/skia-metal", LIBRARY)
+  cached_lib = joinpath(homedir(), ".cache", "minifb", "skia-metal", LIBRARY)
+  isfile(cached_lib) ? cached_lib : normpath(@__DIR__, "build/skia-metal", LIBRARY)
 end
 
 function resolve(path)
   path === nothing && return nothing
   p = String(path)
-  if cached_syms[] !== nothing && cached_path[] == p
-    return cached_syms[]
+  entry = cached[]
+  if entry !== nothing && entry[1] == p
+    return entry[3]
   end
-  lib = Libdl.dlopen_e(p)
-  lib == C_NULL && return nothing
-  ptrs = map(name -> Libdl.dlsym_e(lib, name), SYMBOL_NAMES)
-  if C_NULL in ptrs
-    Libdl.dlclose(lib)
-    return nothing
+  lock(RESOLVE_LOCK) do
+    entry = cached[]
+    if entry !== nothing && entry[1] == p
+      return entry[3]
+    end
+    lib = Libdl.dlopen_e(p)
+    lib == C_NULL && return nothing
+    ptrs = map(name -> Libdl.dlsym_e(lib, name), SYMBOL_NAMES)
+    if C_NULL in ptrs
+      Libdl.dlclose(lib)
+      return nothing
+    end
+    s = Symbols(ptrs...)
+    cached[] = (p, lib, s)
+    s
   end
-  s = Symbols(ptrs...)
-  cached_handle[] = lib
-  cached_path[] = p
-  cached_syms[] = s
-  s
 end
 
 function available(; path=library())
@@ -135,9 +146,17 @@ end
 
 function offscreen_context(; path=library())
   s = resolve(path)
-  s === nothing ? Ptr{Skia.gr_direct_context_t}(C_NULL) :
-    ccall(s.offscreen_context, Ptr{Skia.gr_direct_context_t}, ())
+  s === nothing && return Ptr{Skia.gr_direct_context_t}(C_NULL)
+  lock(OFFSCREEN_LOCK) do
+    ctx = ccall(s.offscreen_context, Ptr{Skia.gr_direct_context_t}, ())
+    cached_offscreen_ctx[] = ctx
+    ctx
+  end
 end
+
+with_ctx_lock(f, ctx::Ptr) =
+  Ptr{Skia.gr_direct_context_t}(ctx) == cached_offscreen_ctx[] && cached_offscreen_ctx[] != C_NULL ?
+    lock(f, OFFSCREEN_LOCK) : f()
 
 function window_create(nswindow::Ptr, w::Integer, h::Integer; path=library())
   s = resolve(path)
@@ -173,7 +192,10 @@ end
 function window_present_pixels(mw::Ptr, pixels, src_w::Integer, src_h::Integer;
                                is_bgra::Bool=true, by_column::Bool=false, path=library())
   s = resolve(path)
-  (s === nothing || mw == C_NULL) && return false
+  (s === nothing || mw == C_NULL || src_w <= 0 || src_h <= 0) && return false
+  if !(pixels isa Ptr)
+    sizeof(pixels) >= Int(src_w) * Int(src_h) * 4 || return false
+  end
   GC.@preserve pixels begin
     ptr = pixels isa Ptr ? Ptr{Cvoid}(pixels) : Ptr{Cvoid}(pointer(pixels))
     ptr == C_NULL && return false
@@ -203,15 +225,14 @@ function wrap_texture(ctx::Ptr, mtl_texture::Ptr,
                       w::Integer, h::Integer; srgb::Bool=true, is_bgra::Bool=true, path=library())
   s = resolve(path)
   (s === nothing || ctx == C_NULL || mtl_texture == C_NULL) && return Ptr{Skia.sk_image_t}(C_NULL)
-  ccall(s.wrap_texture, Ptr{Skia.sk_image_t},
-        (Ptr{Skia.gr_direct_context_t}, Ptr{Cvoid}, Cint, Cint, Bool, Bool),
-        Ptr{Skia.gr_direct_context_t}(ctx), Ptr{Cvoid}(mtl_texture), Cint(w), Cint(h), srgb, is_bgra)
+  with_ctx_lock(ctx) do
+    ccall(s.wrap_texture, Ptr{Skia.sk_image_t},
+          (Ptr{Skia.gr_direct_context_t}, Ptr{Cvoid}, Cint, Cint, Bool, Bool),
+          Ptr{Skia.gr_direct_context_t}(ctx), Ptr{Cvoid}(mtl_texture), Cint(w), Cint(h), srgb, is_bgra)
+  end
 end
 
-function with_offscreen(f, w::Integer, h::Integer;
-                        srgb::Bool=false, use_window_ctx::Bool=false, path=library())
-  s = resolve(path)
-  s === nothing && return nothing
+function run_offscreen(f, s::Symbols, w::Integer, h::Integer, srgb::Bool, use_window_ctx::Bool)
   handle = ccall(s.offscreen_create, Ptr{Cvoid}, (Cint, Cint, Bool, Bool),
                  Cint(w), Cint(h), srgb, use_window_ctx)
   handle == C_NULL && return nothing
@@ -224,6 +245,22 @@ function with_offscreen(f, w::Integer, h::Integer;
   end
 end
 
+function with_offscreen(f, w::Integer, h::Integer;
+                        srgb::Bool=false, use_window_ctx::Bool=false, path=library())
+  s = resolve(path)
+  s === nothing && return nothing
+  if use_window_ctx
+    run_offscreen(f, s, w, h, srgb, true)
+  else
+    # Park contending Julia threads in a GC-safe scheduler lock before entering C++.
+    lock(OFFSCREEN_LOCK) do
+      cached_offscreen_ctx[] == C_NULL &&
+        (cached_offscreen_ctx[] = ccall(s.offscreen_context, Ptr{Skia.gr_direct_context_t}, ()))
+      run_offscreen(f, s, w, h, srgb, false)
+    end
+  end
+end
+
 function offscreen_read!(off::Offscreen, buf::DenseArray{UInt8}; premul::Bool=true)
   GC.@preserve buf ccall(off.read_fn, Bool, (Ptr{Cvoid}, Ptr{UInt8}, Csize_t, Bool),
                          off.handle, pointer(buf), Csize_t(sizeof(buf)), premul)
@@ -232,35 +269,43 @@ end
 function set_cache_limit!(ctx::Ptr, bytes::Integer; path=library())
   s = resolve(path)
   (s === nothing || ctx == C_NULL) && return nothing
-  ccall(s.set_cache_limit, Cvoid, (Ptr{Skia.gr_direct_context_t}, Csize_t),
-        Ptr{Skia.gr_direct_context_t}(ctx), Csize_t(max(0, bytes)))
+  with_ctx_lock(ctx) do
+    ccall(s.set_cache_limit, Cvoid, (Ptr{Skia.gr_direct_context_t}, Csize_t),
+          Ptr{Skia.gr_direct_context_t}(ctx), Csize_t(max(0, bytes)))
+  end
   nothing
 end
 
 function cache_limit(ctx::Ptr; path=library())
   s = resolve(path)
   (s === nothing || ctx == C_NULL) && return -1
-  Int(ccall(s.get_cache_limit, Csize_t, (Ptr{Skia.gr_direct_context_t},),
-            Ptr{Skia.gr_direct_context_t}(ctx)))
+  with_ctx_lock(ctx) do
+    Int(ccall(s.get_cache_limit, Csize_t, (Ptr{Skia.gr_direct_context_t},),
+              Ptr{Skia.gr_direct_context_t}(ctx)))
+  end
 end
 
 function cache_usage(ctx::Ptr; path=library())
   s = resolve(path)
   (s === nothing || ctx == C_NULL) && return (count=0, bytes=0, purgeable=0)
-  count = Ref{Cint}(0)
-  bytes = Ref{Csize_t}(0)
-  purgeable = Ref{Csize_t}(0)
-  ccall(s.get_cache_usage, Cvoid,
-        (Ptr{Skia.gr_direct_context_t}, Ref{Cint}, Ref{Csize_t}, Ref{Csize_t}),
-        Ptr{Skia.gr_direct_context_t}(ctx), count, bytes, purgeable)
-  (count=Int(count[]), bytes=Int(bytes[]), purgeable=Int(purgeable[]))
+  with_ctx_lock(ctx) do
+    count = Ref{Cint}(0)
+    bytes = Ref{Csize_t}(0)
+    purgeable = Ref{Csize_t}(0)
+    ccall(s.get_cache_usage, Cvoid,
+          (Ptr{Skia.gr_direct_context_t}, Ref{Cint}, Ref{Csize_t}, Ref{Csize_t}),
+          Ptr{Skia.gr_direct_context_t}(ctx), count, bytes, purgeable)
+    (count=Int(count[]), bytes=Int(bytes[]), purgeable=Int(purgeable[]))
+  end
 end
 
 function purge_cache!(ctx::Ptr; scratch_only::Bool=false, path=library())
   s = resolve(path)
   (s === nothing || ctx == C_NULL) && return nothing
-  ccall(s.purge_unlocked, Cvoid, (Ptr{Skia.gr_direct_context_t}, Bool),
-        Ptr{Skia.gr_direct_context_t}(ctx), scratch_only)
+  with_ctx_lock(ctx) do
+    ccall(s.purge_unlocked, Cvoid, (Ptr{Skia.gr_direct_context_t}, Bool),
+          Ptr{Skia.gr_direct_context_t}(ctx), scratch_only)
+  end
   nothing
 end
 
@@ -268,7 +313,9 @@ function deferred_cleanup!(ctx::Ptr, unused_ms::Integer=15_000;
                            scratch_only::Bool=false, path=library())
   s = resolve(path)
   (s === nothing || ctx == C_NULL) && return nothing
-  ccall(s.deferred_cleanup, Cvoid, (Ptr{Skia.gr_direct_context_t}, Int64, Bool),
-        Ptr{Skia.gr_direct_context_t}(ctx), Int64(unused_ms), scratch_only)
+  with_ctx_lock(ctx) do
+    ccall(s.deferred_cleanup, Cvoid, (Ptr{Skia.gr_direct_context_t}, Int64, Bool),
+          Ptr{Skia.gr_direct_context_t}(ctx), Int64(unused_ms), scratch_only)
+  end
   nothing
 end

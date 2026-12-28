@@ -8,6 +8,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <Metal/Metal.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -42,7 +43,8 @@ struct MetalRuntime {
   id<MTLCommandQueue> queue = nil;
   sk_sp<GrDirectContext> window_ctx;
   sk_sp<GrDirectContext> offscreen_ctx;
-  std::mutex offscreen_mu;
+  std::atomic<GrDirectContext *> offscreen_ctx_raw{nullptr};
+  std::recursive_mutex offscreen_mu;
 
   MetalRuntime() {
     @autoreleasepool {
@@ -71,13 +73,21 @@ struct MetalRuntime {
   GrDirectContext *offscreen_context_locked() {
     if (!offscreen_ctx) {
       offscreen_ctx = make_context();
+      offscreen_ctx_raw.store(offscreen_ctx.get(), std::memory_order_release);
     }
     return offscreen_ctx.get();
   }
 
   GrDirectContext *offscreen_context() {
-    std::lock_guard<std::mutex> guard(offscreen_mu);
+    std::lock_guard<std::recursive_mutex> guard(offscreen_mu);
     return offscreen_context_locked();
+  }
+
+  std::unique_lock<std::recursive_mutex> lock_if_offscreen(GrDirectContext *ctx) {
+    if (ctx && ctx == offscreen_ctx_raw.load(std::memory_order_acquire)) {
+      return std::unique_lock<std::recursive_mutex>(offscreen_mu);
+    }
+    return {};
   }
 };
 
@@ -108,7 +118,7 @@ struct MetalWindow {
 
 struct OffscreenSurface {
   // Keep lock declared before surface so ~SkSurface() runs while offscreen_mu is held.
-  std::unique_lock<std::mutex> lock;
+  std::unique_lock<std::recursive_mutex> lock;
   sk_sp<SkSurface> surface;
   SkImageInfo info;
 };
@@ -363,6 +373,7 @@ extern "C" SkImage *minifb_metal_wrap_texture(
     GrDirectContext *ctx, void *mtl_texture, int w, int h, bool srgb, bool is_bgra) {
   @autoreleasepool {
     if (!ctx || !mtl_texture || w <= 0 || h <= 0) return nullptr;
+    auto lock = runtime().lock_if_offscreen(ctx);
     GrMtlTextureInfo info;
     info.fTexture.retain(mtl_texture);
     auto backend_tex = GrBackendTextures::MakeMtl(w, h, skgpu::Mipmapped::kNo, info);
@@ -384,12 +395,12 @@ extern "C" OffscreenSurface *minifb_metal_offscreen_create(
   @autoreleasepool {
     if (w <= 0 || h <= 0) return nullptr;
     auto &rt = runtime();
-    std::unique_lock<std::mutex> lock;
+    std::unique_lock<std::recursive_mutex> lock;
     GrDirectContext *ctx = nullptr;
     if (use_window_ctx) {
       ctx = rt.window_context();
     } else {
-      lock = std::unique_lock<std::mutex>(rt.offscreen_mu);
+      lock = std::unique_lock<std::recursive_mutex>(rt.offscreen_mu);
       ctx = rt.offscreen_context_locked();
     }
     if (!ctx) return nullptr;
@@ -437,13 +448,17 @@ extern "C" void minifb_metal_offscreen_destroy(OffscreenSurface *s) {
 
 extern "C" void minifb_metal_set_cache_limit(GrDirectContext *ctx, size_t bytes) {
   @autoreleasepool {
-    if (ctx) ctx->setResourceCacheLimit(bytes);
+    if (!ctx) return;
+    auto lock = runtime().lock_if_offscreen(ctx);
+    ctx->setResourceCacheLimit(bytes);
   }
 }
 
 extern "C" size_t minifb_metal_get_cache_limit(GrDirectContext *ctx) {
   @autoreleasepool {
-    return ctx ? ctx->getResourceCacheLimit() : 0;
+    if (!ctx) return 0;
+    auto lock = runtime().lock_if_offscreen(ctx);
+    return ctx->getResourceCacheLimit();
   }
 }
 
@@ -456,6 +471,7 @@ extern "C" void minifb_metal_get_cache_usage(
       if (purgeable) *purgeable = 0;
       return;
     }
+    auto lock = runtime().lock_if_offscreen(ctx);
     ctx->getResourceCacheUsage(count, bytes);
     if (purgeable) *purgeable = ctx->getResourceCachePurgeableBytes();
   }
@@ -464,6 +480,7 @@ extern "C" void minifb_metal_get_cache_usage(
 extern "C" void minifb_metal_purge_unlocked(GrDirectContext *ctx, bool scratch_only) {
   @autoreleasepool {
     if (!ctx) return;
+    auto lock = runtime().lock_if_offscreen(ctx);
     ctx->purgeUnlockedResources(
         scratch_only ? GrPurgeResourceOptions::kScratchResourcesOnly
                      : GrPurgeResourceOptions::kAllResources);
@@ -474,6 +491,7 @@ extern "C" void minifb_metal_deferred_cleanup(
     GrDirectContext *ctx, int64_t unused_ms, bool scratch_only) {
   @autoreleasepool {
     if (!ctx) return;
+    auto lock = runtime().lock_if_offscreen(ctx);
     ctx->performDeferredCleanup(
         std::chrono::milliseconds(unused_ms),
         scratch_only ? GrPurgeResourceOptions::kScratchResourcesOnly

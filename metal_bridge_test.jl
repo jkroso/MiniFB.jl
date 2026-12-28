@@ -150,6 +150,56 @@ if Sys.isapple()
     @test (Int(buf_win[1]), Int(buf_win[2]), Int(buf_win[3]), Int(buf_win[4])) == (32, 64, 224, 255)
   end
 
+  @testset "offscreen re-entrancy, synchronized offscreen_ctx ops, and multithreaded contention" begin
+    # Calling offscreen_context(), cache controls, wrap_texture, and nested with_offscreen
+    # from inside with_offscreen must not deadlock.
+    nested_result = MB.with_offscreen(8, 8; srgb=true) do outer
+      octx = MB.offscreen_context()
+      @test octx != C_NULL
+      usage = MB.cache_usage(octx)
+      @test usage.count >= 0 && usage.bytes >= 0
+      lim = MB.cache_limit(octx)
+      @test lim > 0
+      MB.set_cache_limit!(octx, lim)
+      MB.deferred_cleanup!(octx, 0; scratch_only=true)
+      MB.purge_cache!(octx; scratch_only=true)
+
+      # Nested with_offscreen on the same thread
+      inner_buf = zeros(UInt8, 4 * 4 * 4)
+      inner_ok = MB.with_offscreen(4, 4; srgb=true) do inner
+        Skia.sk_canvas_clear(inner.canvas, 0xff1090d0) # ARGB: R=16, G=144, B=208, A=255
+        MB.offscreen_read!(inner, inner_buf; premul=false)
+      end
+      @test inner_ok === true
+      @test (Int(inner_buf[1]), Int(inner_buf[2]), Int(inner_buf[3]), Int(inner_buf[4])) == (16, 144, 208, 255)
+
+      # Outer surface remains intact after inner surface is destroyed
+      outer_buf = zeros(UInt8, 8 * 8 * 4)
+      Skia.sk_canvas_clear(outer.canvas, 0xffe05010) # ARGB: R=224, G=80, B=16, A=255
+      @test MB.offscreen_read!(outer, outer_buf; premul=false)
+      (Int(outer_buf[1]), Int(outer_buf[2]), Int(outer_buf[3]), Int(outer_buf[4]))
+    end
+    @test nested_result == (224, 80, 16, 255)
+
+    # Concurrent multithreaded with_offscreen + GC allocations (tests GC safepoint safety)
+    tasks = map(1:8) do i
+      Threads.@spawn begin
+        color = UInt32(0xff000000) | (UInt32(i * 25) << 16) | (UInt32(255 - i * 20) << 8) | UInt32(i * 15)
+        expected = (i * 25, 255 - i * 20, i * 15, 255)
+        buf = zeros(UInt8, 8 * 8 * 4)
+        ok = MB.with_offscreen(8, 8; srgb=true) do off
+          # Trigger Julia heap allocations and GC while holding offscreen lock
+          tmp = [fill(UInt8(i), 256) for _ in 1:64]
+          i == 4 && GC.gc(false)
+          Skia.sk_canvas_clear(off.canvas, color)
+          MB.offscreen_read!(off, buf; premul=false) && length(tmp) == 64
+        end
+        ok && (Int(buf[1]), Int(buf[2]), Int(buf[3]), Int(buf[4])) == expected
+      end
+    end
+    @test all(fetch, tasks)
+  end
+
   @testset "wrap_texture zero-copy MTLTexture draw and readback" begin
     dev = MB.device()
     w, h = 8, 8
@@ -281,20 +331,29 @@ if Sys.isapple()
       @test MB.window_present_pixels(mw, bgra_same, 16, 12; is_bgra=true, by_column=false)
       @test MB.window_read_pixel(mw, 8, 6) == (16, 192, 48, 255)
 
-      # present_pixels: column-major RGBA with scaling (2x2 -> 16x12)
-      # In Julia, Matrix(h, w) stores column 1 (top-left, bottom-left), column 2 (top-right, bottom-right)
+      # present_pixels: undersized buffer or non-positive dims return false safely
+      @test !MB.window_present_pixels(mw, zeros(UInt32, 3), 16, 12; is_bgra=true, by_column=false)
+      @test !MB.window_present_pixels(mw, bgra_same, 0, 12; is_bgra=true, by_column=false)
+      @test !MB.window_present_pixels(mw, bgra_same, 16, -1; is_bgra=true, by_column=false)
+
+      # present_pixels: non-square column-major RGBA with scaling (src_w=3, src_h=2 -> 16x12)
+      # Julia stores Matrix(src_h=2, src_w=3) column-by-column; distinct color per cell catches stride/transpose bugs.
       # RGBA bytes: (R, G, B, A) as UInt32 little-endian = A<<24 | B<<16 | G<<8 | R
       rgba_px(r, g, b, a) = UInt32(a) << 24 | UInt32(b) << 16 | UInt32(g) << 8 | UInt32(r)
-      col_mat = Matrix{UInt32}(undef, 2, 2)
-      col_mat[1, 1] = rgba_px(250, 10, 20, 255)   # top-left: red
-      col_mat[2, 1] = rgba_px(10, 250, 20, 255)   # bottom-left: green
-      col_mat[1, 2] = rgba_px(10, 20, 250, 255)   # top-right: blue
-      col_mat[2, 2] = rgba_px(240, 240, 10, 255)  # bottom-right: yellow
-      @test MB.window_present_pixels(mw, col_mat, 2, 2; is_bgra=false, by_column=true)
+      col_mat = Matrix{UInt32}(undef, 2, 3) # height=2 rows, width=3 cols
+      col_mat[1, 1] = rgba_px(250, 10, 20, 255)   # (x=0, y=0) top-left
+      col_mat[2, 1] = rgba_px(10, 250, 20, 255)   # (x=0, y=1) bottom-left
+      col_mat[1, 2] = rgba_px(10, 20, 250, 255)   # (x=1, y=0) top-middle
+      col_mat[2, 2] = rgba_px(240, 240, 10, 255)  # (x=1, y=1) bottom-middle
+      col_mat[1, 3] = rgba_px(220, 40, 200, 255)  # (x=2, y=0) top-right
+      col_mat[2, 3] = rgba_px(40, 210, 220, 255)  # (x=2, y=1) bottom-right
+      @test MB.window_present_pixels(mw, col_mat, 3, 2; is_bgra=false, by_column=true)
       @test MB.window_read_pixel(mw, 2, 2) == (250, 10, 20, 255)
-      @test MB.window_read_pixel(mw, 2, 10) == (10, 250, 20, 255)
-      @test MB.window_read_pixel(mw, 14, 2) == (10, 20, 250, 255)
-      @test MB.window_read_pixel(mw, 14, 10) == (240, 240, 10, 255)
+      @test MB.window_read_pixel(mw, 2, 9) == (10, 250, 20, 255)
+      @test MB.window_read_pixel(mw, 8, 2) == (10, 20, 250, 255)
+      @test MB.window_read_pixel(mw, 8, 9) == (240, 240, 10, 255)
+      @test MB.window_read_pixel(mw, 14, 2) == (220, 40, 200, 255)
+      @test MB.window_read_pixel(mw, 14, 9) == (40, 210, 220, 255)
     finally
       MB.window_destroy(mw)
       ccall(:objc_msgSend, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}), nswin, sel("close"))

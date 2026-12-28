@@ -41,6 +41,7 @@ function compile(out=default_path(); bundled=false)
   Sys.isapple() || error("Building the Metal bridge requires macOS")
   Base.pkgversion(Skia.Skia_jll) == MetalBridge.SKIA_VERSION ||
     error("Update the Metal bridge headers to match the installed Skia_jll")
+  out = abspath(out)
   libdir = dirname(Skia.libskia)
   artifact = basename(dirname(libdir))
   rpath = bundled ? "@loader_path/../share/julia/artifacts/$artifact/lib" : libdir
