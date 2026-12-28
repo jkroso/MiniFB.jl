@@ -194,7 +194,8 @@ function window_present_pixels(mw::Ptr, pixels, src_w::Integer, src_h::Integer;
   s = resolve(path)
   (s === nothing || mw == C_NULL || src_w <= 0 || src_h <= 0) && return false
   if !(pixels isa Ptr)
-    sizeof(pixels) >= Int(src_w) * Int(src_h) * 4 || return false
+    nbytes = pixels isa AbstractArray ? length(pixels) * sizeof(eltype(pixels)) : sizeof(pixels)
+    nbytes >= Int(src_w) * Int(src_h) * 4 || return false
   end
   GC.@preserve pixels begin
     ptr = pixels isa Ptr ? Ptr{Cvoid}(pixels) : Ptr{Cvoid}(pointer(pixels))

@@ -21,9 +21,12 @@ The colour of the pixel `x`, `y` points from the top left of window `w`, in
 the frame that's about to be shown, as red, green, blue and alpha from 0 to 255
 """
 pixel(w, x, y) = begin
-  p = zeros(UInt8, 4)
   fb = GLFW.GetFramebufferSize(w.glfw[1])
   s = fb.width / w.size[1].value
+  if MiniFB.is_metal_window(w)
+    return SK.MetalBridge.window_read_pixel(MiniFB.metal_windows[objectid(w)], round(Int, x * s), round(Int, y * s))
+  end
+  p = zeros(UInt8, 4)
   glReadPixels(round(Int, x * s), round(Int, fb.height - y * s), 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, p)
   Tuple(Int.(p))
 end

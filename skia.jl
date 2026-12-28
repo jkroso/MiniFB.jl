@@ -1,5 +1,6 @@
 @use "github.com/jkroso/Units.jl" Angle Radian
-@use "." AbstractWindow int flt Drawn drop_gpu!
+@use "." AbstractWindow int flt Drawn drop_gpu! metal_windows is_metal_window
+@use "./metal_bridge" => MetalBridge
 @use Colors...
 @use Skia
 @use GLFW
@@ -257,6 +258,8 @@ mutable struct GPU
   retained_valid::Bool
   size::Tuple{Int,Int}               # of the window's framebuffer, in the screen's pixels
   last_cleanup::Float64              # time() of the last deferred GPU cache sweep
+  backend::Symbol                    # :metal or :gl
+  metal_win::Ptr{Cvoid}
 end
 
 # Skia's C wrapper doesn't expose GrDirectContext's resource cache controls, so
@@ -318,8 +321,16 @@ init_gpu_cache_fns!() = begin
   nothing
 end
 
+is_metal_context(context::Ptr{Skia.gr_direct_context_t}) = begin
+  (context == C_NULL || MetalBridge.cached[] === nothing) && return false
+  context == MetalBridge.cached_offscreen_ctx[] && return true
+  any(g -> g.backend === :metal && g.context == context, values(gpus)) && return true
+  context == MetalBridge.window_context() || context == MetalBridge.offscreen_context()
+end
+
 "Set the maximum bytes of GPU resources Skia may cache for `context`."
 set_gpu_cache_limit!(context::Ptr{Skia.gr_direct_context_t}, bytes::Integer) = begin
+  is_metal_context(context) && return MetalBridge.set_cache_limit!(context, bytes)
   fn = gpu_cache_fns.set_limit
   (context == C_NULL || fn == C_NULL) && return nothing
   ccall(fn, Cvoid, (Ptr{Skia.gr_direct_context_t}, Csize_t), context, Csize_t(max(0, bytes)))
@@ -328,6 +339,7 @@ end
 
 "Maximum bytes of GPU resources Skia may cache for `context`, or -1 when unavailable."
 gpu_cache_limit(context::Ptr{Skia.gr_direct_context_t}) = begin
+  is_metal_context(context) && return MetalBridge.cache_limit(context)
   fn = gpu_cache_fns.get_limit
   (context == C_NULL || fn == C_NULL) && return -1
   Int(ccall(fn, Csize_t, (Ptr{Skia.gr_direct_context_t},), context))
@@ -335,6 +347,7 @@ end
 
 "Current `(count, bytes, purgeable)` of Skia's GPU resource cache for `context`."
 gpu_cache_usage(context::Ptr{Skia.gr_direct_context_t}) = begin
+  is_metal_context(context) && return MetalBridge.cache_usage(context)
   fn = gpu_cache_fns.get_usage
   (context == C_NULL || fn == C_NULL) && return (count=0, bytes=0, purgeable=0)
   cnt = Ref{Cint}(0)
@@ -347,6 +360,7 @@ end
 
 "Purge unlocked GPU resources and stale GPU text blobs from `context`."
 purge_gpu_cache!(context::Ptr{Skia.gr_direct_context_t}; scratch_only::Bool=false) = begin
+  is_metal_context(context) && return MetalBridge.purge_cache!(context; scratch_only)
   fn = gpu_cache_fns.purge_unlocked
   (context == C_NULL || fn == C_NULL) && return nothing
   # GrPurgeResourceOptions: 0 = kAllResources, 1 = kScratchResourcesOnly
@@ -356,16 +370,44 @@ end
 
 "Purge unlocked GPU resources in `context` unused for at least `unused_ms` ms, plus stale GPU text blobs."
 deferred_gpu_cleanup!(context::Ptr{Skia.gr_direct_context_t}, unused_ms::Integer=GPU_CLEANUP_UNUSED_MS; scratch_only::Bool=false) = begin
+  is_metal_context(context) && return MetalBridge.deferred_cleanup!(context, unused_ms; scratch_only)
   fn = gpu_cache_fns.deferred_cleanup
   (context == C_NULL || fn == C_NULL) && return nothing
   ccall(fn, Cvoid, (Ptr{Skia.gr_direct_context_t}, Int64, Cint), context, Int64(unused_ms), Cint(scratch_only ? 1 : 0))
   nothing
 end
 
-set_gpu_cache_limit!(w::AbstractWindow, bytes::Integer) = (g = get(gpus, objectid(w), nothing); g === nothing || set_gpu_cache_limit!(g.context, bytes); nothing)
-gpu_cache_limit(w::AbstractWindow) = (g = get(gpus, objectid(w), nothing); g === nothing ? -1 : gpu_cache_limit(g.context))
-gpu_cache_usage(w::AbstractWindow) = (g = get(gpus, objectid(w), nothing); g === nothing ? (count=0, bytes=0, purgeable=0) : gpu_cache_usage(g.context))
-purge_gpu_cache!(w::AbstractWindow; scratch_only::Bool=false) = (g = get(gpus, objectid(w), nothing); g === nothing || purge_gpu_cache!(g.context; scratch_only); nothing)
+deferred_gpu_cleanup!(g::GPU, unused_ms::Integer=GPU_CLEANUP_UNUSED_MS; scratch_only::Bool=false) =
+  g.backend === :metal ? MetalBridge.deferred_cleanup!(g.context, unused_ms; scratch_only) :
+                         deferred_gpu_cleanup!(g.context, unused_ms; scratch_only)
+
+set_gpu_cache_limit!(w::AbstractWindow, bytes::Integer) = begin
+  g = get(gpus, objectid(w), nothing)
+  g === nothing && return nothing
+  g.backend === :metal ? MetalBridge.set_cache_limit!(g.context, bytes) : set_gpu_cache_limit!(g.context, bytes)
+end
+gpu_cache_limit(w::AbstractWindow) = begin
+  g = get(gpus, objectid(w), nothing)
+  g === nothing ? -1 : g.backend === :metal ? MetalBridge.cache_limit(g.context) : gpu_cache_limit(g.context)
+end
+gpu_cache_usage(w::AbstractWindow) = begin
+  g = get(gpus, objectid(w), nothing)
+  g === nothing ? (count=0, bytes=0, purgeable=0) : g.backend === :metal ? MetalBridge.cache_usage(g.context) : gpu_cache_usage(g.context)
+end
+purge_gpu_cache!(w::AbstractWindow; scratch_only::Bool=false) = begin
+  g = get(gpus, objectid(w), nothing)
+  g === nothing && return nothing
+  g.backend === :metal ? MetalBridge.purge_cache!(g.context; scratch_only) : purge_gpu_cache!(g.context; scratch_only)
+end
+
+metal_available() = MetalBridge.available()
+metal_device() = MetalBridge.device()
+metal_queue() = MetalBridge.queue()
+metal_window_context() = MetalBridge.window_context()
+metal_offscreen_context() = MetalBridge.offscreen_context()
+wrap_metal_texture(ctx, tex, w, h; srgb=true, is_bgra=true) = MetalBridge.wrap_texture(ctx, tex, w, h; srgb, is_bgra)
+with_metal_surface(f, w, h; srgb=true, use_window_ctx=false) = MetalBridge.with_offscreen(f, w, h; srgb, use_window_ctx)
+metal_offscreen_read!(off, bytes; premul=false) = MetalBridge.offscreen_read!(off, bytes; premul)
 
 "What Skia draws each window with on the graphics card, by `objectid`"
 const gpus = Dict{UInt,GPU}()
@@ -427,6 +469,36 @@ gpu!(w::AbstractWindow) = begin
   size = (Int(fb.width), Int(fb.height))
   (size[1] <= 0 || size[2] <= 0) && return :empty
   g = get(gpus, id, nothing)
+  if is_metal_window(w)
+    mw = metal_windows[id]
+    ctx = MetalBridge.window_context()
+    if ctx == C_NULL
+      no_gpu_reason[id] = "MetalBridge.window_context returned NULL"
+      return nothing
+    end
+    if g === nothing
+      MetalBridge.set_cache_limit!(ctx, gpu_cache_bytes[])
+      g = gpus[id] = GPU(ctx, C_NULL, C_NULL, C_NULL, false, (0, 0), time(), :metal, mw)
+    end
+    if g.size != size || g.retained != MetalBridge.window_retained_surface(mw)
+      was_sized = g.size != (0, 0)
+      was_sized && MetalBridge.purge_cache!(ctx; scratch_only=true)
+      if !MetalBridge.window_resize(mw, size...)
+        no_gpu_reason[id] = "MetalBridge.window_resize failed for $(size)"
+        return nothing
+      end
+      surf = MetalBridge.window_retained_surface(mw)
+      if surf == C_NULL
+        no_gpu_reason[id] = "MetalBridge.window_retained_surface returned NULL for $(size)"
+        return nothing
+      end
+      g.retained = surf
+      g.surface = surf
+      g.retained_valid = false
+      g.size = size
+    end
+    return g
+  end
   if g === nothing
     interface = Skia.gr_glinterface_create_native_interface()
     if interface == C_NULL
@@ -440,7 +512,7 @@ gpu!(w::AbstractWindow) = begin
       return nothing
     end
     set_gpu_cache_limit!(context, gpu_cache_bytes[])
-    g = gpus[id] = GPU(context, C_NULL, C_NULL, C_NULL, false, (0, 0), time())
+    g = gpus[id] = GPU(context, C_NULL, C_NULL, C_NULL, false, (0, 0), time(), :gl, C_NULL)
   end
   if g.size != size
     was_sized = g.size != (0, 0)
@@ -457,7 +529,7 @@ end
 "Draw window `w` with Skia on the graphics card, with `f(canvas, size, args...)`"
 draw_with_gpu(f::Function, g::GPU, w::AbstractWindow, args...; dirty=nothing, scroll_blit=nothing) = begin
   # MiniFB used OpenGL since Skia last drew, so Skia can't trust what it thinks is set
-  Skia.gr_direct_context_reset(g.context)
+  g.backend === :gl && Skia.gr_direct_context_reset(g.context)
   use_retained = g.retained != C_NULL
   target = use_retained ? g.retained : g.surface
   canvas = Skia.sk_surface_get_canvas(target)
@@ -492,19 +564,21 @@ draw_with_gpu(f::Function, g::GPU, w::AbstractWindow, args...; dirty=nothing, sc
     current_gpu_ctx[] = prev_ctx
     # The canvas lasts from frame to frame, so it mustn't keep this frame's scale or clip
     Skia.sk_canvas_restore_to_count(canvas, saves)
-    if use_retained
-      snap = Skia.sk_surface_make_image_snapshot(g.retained)
-      if snap != C_NULL
-        fb_canvas = Skia.sk_surface_get_canvas(g.surface)
-        r = Ref(Skia.sk_rect_t(0f0, 0f0, Float32(fb_w), Float32(fb_h)))
-        Skia.sk_canvas_draw_image_rect(fb_canvas, snap, r, r, copy_sampling, copy_paint(), Skia.SRC_RECT_CONSTRAINT_FAST)
-        Skia.sk_image_unref(snap)
+    if g.backend === :gl
+      if use_retained
+        snap = Skia.sk_surface_make_image_snapshot(g.retained)
+        if snap != C_NULL
+          fb_canvas = Skia.sk_surface_get_canvas(g.surface)
+          r = Ref(Skia.sk_rect_t(0f0, 0f0, Float32(fb_w), Float32(fb_h)))
+          Skia.sk_canvas_draw_image_rect(fb_canvas, snap, r, r, copy_sampling, copy_paint(), Skia.SRC_RECT_CONSTRAINT_FAST)
+          Skia.sk_image_unref(snap)
+        end
       end
+      Skia.gr_direct_context_flush_and_submit(g.context, false)
     end
-    Skia.gr_direct_context_flush_and_submit(g.context, false)
     now = time()
     if now - g.last_cleanup >= GPU_CLEANUP_INTERVAL
-      deferred_gpu_cleanup!(g.context, GPU_CLEANUP_UNUSED_MS)
+      deferred_gpu_cleanup!(g, GPU_CLEANUP_UNUSED_MS)
       g.last_cleanup = now
     end
   end
@@ -517,9 +591,13 @@ drop_gpu!(w::AbstractWindow) = begin
   delete!(no_gpu_reason, objectid(w))
   g = pop!(gpus, objectid(w), nothing)
   g === nothing && return
-  free_surface!(g)
-  Skia.gr_direct_context_release_resources_and_abandon_context(g.context)
-  Skia.gr_direct_context_unref(g.context)
+  if g.backend === :metal
+    MetalBridge.purge_cache!(g.context; scratch_only=true)
+  else
+    free_surface!(g)
+    Skia.gr_direct_context_release_resources_and_abandon_context(g.context)
+    Skia.gr_direct_context_unref(g.context)
+  end
   nothing
 end
 
@@ -531,7 +609,7 @@ with the CPU and returns the pixels.
 drawing(f::Function, w::AbstractWindow, args...; dirty=nothing, scroll_blit=nothing) = begin
   id = objectid(w)
   if use_gpu[] && isopen(w) && !(id in no_gpu)
-    GLFW.MakeContextCurrent(w.glfw[1])
+    is_metal_window(w) || GLFW.MakeContextCurrent(w.glfw[1])
     g = try
       gpu!(w)
     catch e
@@ -873,4 +951,5 @@ end
 rounded_rectangle(canvas, origin, size, radius; kwargs...) = rounded_rectangle(canvas, origin[1], origin[2], size[1], size[2], radius; kwargs...)
 
 export arc, drawing, path, rectangle, line, line_to, move_to, rounded_rectangle, text, measure_text, measure_width, text_bounds, font_metrics, drop_buffer!, invalidate_surface!,
-       with_fill_paint, with_stroke_paint, current_gpu_ctx, gpu_cache_limit, set_gpu_cache_limit!, gpu_cache_usage, purge_gpu_cache!, deferred_gpu_cleanup!
+       with_fill_paint, with_stroke_paint, current_gpu_ctx, gpu_cache_limit, set_gpu_cache_limit!, gpu_cache_usage, purge_gpu_cache!, deferred_gpu_cleanup!,
+       metal_available, metal_device, metal_queue, metal_window_context, metal_offscreen_context, wrap_metal_texture, with_metal_surface, metal_offscreen_read!

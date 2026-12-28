@@ -5,8 +5,18 @@
 @use Colors...
 @use GLFW...
 @use LinearAlgebra: Adjoint
+@use "./metal_bridge" => MetalBridge
+
+"False to fall back to OpenGL on macOS. `MINIFB_METAL=0` sets it false when MiniFB loads."
+const use_metal = Ref(true)
+"Live MetalWindow handles keyed by `objectid(w)`."
+const metal_windows = Dict{UInt,Ptr{Cvoid}}()
+
+want_metal() = Sys.isapple() && use_metal[] && MetalBridge.available()
 
 function __init__()
+  empty!(metal_windows)
+  use_metal[] = get(ENV, "MINIFB_METAL", "1") != "0"
   GLFW.Init()
   GLFW.WindowHint(GLFW.CONTEXT_VERSION_MAJOR, 3)
   GLFW.WindowHint(GLFW.CONTEXT_VERSION_MINOR, 3)
@@ -190,6 +200,16 @@ const default_cursor = Ref{Cursor}()
   screen::Screen=Screen()
   focus::Any=nothing
   ui::Any=nothing
+end
+
+is_metal_window(w::AbstractWindow) = haskey(metal_windows, objectid(w))
+
+"Set whether a Metal window's `CAMetalLayer` is opaque. Returns true if applied."
+set_opaque!(w::AbstractWindow, opaque::Bool) = begin
+  mw = get(metal_windows, objectid(w), C_NULL)
+  mw == C_NULL && return false
+  MetalBridge.window_set_opaque!(mw, opaque)
+  true
 end
 
 "On Windows, GLFW window and cursor coordinates are physical pixels rather than logical points."
@@ -685,63 +705,94 @@ end
 show!(w::AbstractWindow) = begin
   sx, sy = win_scale(w)
   width, height = round(Int, flt(w.size[1]) * sx), round(Int, flt(w.size[2]) * sy)
-  window = srgb!(GLFW.CreateWindow(width, height, w.title))
-  GLFW.MakeContextCurrent(window)
-  GLFW.SwapInterval(1)
-  frame = GLFW.GetWindowFrameSize(window)
-  work = monitor_workarea(w.screen.monitor)
-  px_x, px_y = initial_pos(w.position, frame, work, (sx, sy))
-  GLFW.SetWindowPos(window, px_x, px_y)
-  glViewport(0, 0, GLFW.GetFramebufferSize(window)...)
-  GLFW.ShowWindow(window)
+  metal = false
+  window = nothing
+  if want_metal()
+    GLFW.WindowHint(GLFW.CLIENT_API, GLFW.NO_API)
+    window = try
+      srgb!(GLFW.CreateWindow(width, height, w.title))
+    finally
+      GLFW.WindowHint(GLFW.CLIENT_API, GLFW.OPENGL_API)
+    end
+    frame = GLFW.GetWindowFrameSize(window)
+    work = monitor_workarea(w.screen.monitor)
+    px_x, px_y = initial_pos(w.position, frame, work, (sx, sy))
+    GLFW.SetWindowPos(window, px_x, px_y)
+    GLFW.ShowWindow(window)
+    nswindow = ccall((:glfwGetCocoaWindow, GLFW.libglfw), Ptr{Cvoid}, (GLFW.Window,), window)
+    fb = GLFW.GetFramebufferSize(window)
+    mw = MetalBridge.window_create(nswindow, Int(fb.width), Int(fb.height))
+    if mw != C_NULL
+      w.glfw = Any[window]
+      metal_windows[objectid(w)] = mw
+      metal = true
+    else
+      GLFW.DestroyWindow(window)
+      window = nothing
+    end
+  end
 
-  # Compile shaders
-  vertexShader = glCreateShader(GL_VERTEX_SHADER)
-  glShaderSource(vertexShader, 1, [vertexShaderSource], C_NULL)
-  glCompileShader(vertexShader)
+  if !metal
+    window = srgb!(GLFW.CreateWindow(width, height, w.title))
+    GLFW.MakeContextCurrent(window)
+    GLFW.SwapInterval(1)
+    frame = GLFW.GetWindowFrameSize(window)
+    work = monitor_workarea(w.screen.monitor)
+    px_x, px_y = initial_pos(w.position, frame, work, (sx, sy))
+    GLFW.SetWindowPos(window, px_x, px_y)
+    glViewport(0, 0, GLFW.GetFramebufferSize(window)...)
+    GLFW.ShowWindow(window)
 
-  fragmentShader = glCreateShader(GL_FRAGMENT_SHADER)
-  glShaderSource(fragmentShader, 1, [fragmentShaderSource], C_NULL)
-  glCompileShader(fragmentShader)
+    # Compile shaders
+    vertexShader = glCreateShader(GL_VERTEX_SHADER)
+    glShaderSource(vertexShader, 1, [vertexShaderSource], C_NULL)
+    glCompileShader(vertexShader)
 
-  # Create and link shader program
-  shaderProgram = glCreateProgram()
-  glAttachShader(shaderProgram, vertexShader)
-  glAttachShader(shaderProgram, fragmentShader)
-  glLinkProgram(shaderProgram)
-  glDeleteShader(vertexShader)
-  glDeleteShader(fragmentShader)
-  # Set up VAO, VBO, and EBO
-  VAO = Ref{GLuint}(0)
-  glGenVertexArrays(1, VAO)
-  glBindVertexArray(VAO[])
+    fragmentShader = glCreateShader(GL_FRAGMENT_SHADER)
+    glShaderSource(fragmentShader, 1, [fragmentShaderSource], C_NULL)
+    glCompileShader(fragmentShader)
 
-  VBO = Ref{GLuint}(0)
-  glGenBuffers(1, VBO)
-  glBindBuffer(GL_ARRAY_BUFFER, VBO[])
-  glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_STATIC_DRAW)
+    # Create and link shader program
+    shaderProgram = glCreateProgram()
+    glAttachShader(shaderProgram, vertexShader)
+    glAttachShader(shaderProgram, fragmentShader)
+    glLinkProgram(shaderProgram)
+    glDeleteShader(vertexShader)
+    glDeleteShader(fragmentShader)
+    # Set up VAO, VBO, and EBO
+    VAO = Ref{GLuint}(0)
+    glGenVertexArrays(1, VAO)
+    glBindVertexArray(VAO[])
 
-  EBO = Ref{GLuint}(0)
-  glGenBuffers(1, EBO)
-  glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, EBO[])
-  glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STATIC_DRAW)
+    VBO = Ref{GLuint}(0)
+    glGenBuffers(1, VBO)
+    glBindBuffer(GL_ARRAY_BUFFER, VBO[])
+    glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_STATIC_DRAW)
 
-  # Set vertex attribute pointers
-  glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(Float32), C_NULL)
-  glEnableVertexAttribArray(0)
-  glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(Float32), Ptr{Cvoid}(2 * sizeof(Float32)))
-  glEnableVertexAttribArray(1)
-  glBindVertexArray(0)
+    EBO = Ref{GLuint}(0)
+    glGenBuffers(1, EBO)
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, EBO[])
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STATIC_DRAW)
 
-  # Create and configure texture
-  texture = Ref{GLuint}(0) # Define a reference to hold the texture ID
-  glGenTextures(1, texture) # Generate one texture and store the ID in texture
-  # Use the texture ID in subsequent calls, e.g., binding the texture
-  glBindTexture(GL_TEXTURE_2D, texture[])
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST)
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST)
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
+    # Set vertex attribute pointers
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(Float32), C_NULL)
+    glEnableVertexAttribArray(0)
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(Float32), Ptr{Cvoid}(2 * sizeof(Float32)))
+    glEnableVertexAttribArray(1)
+    glBindVertexArray(0)
+
+    # Create and configure texture
+    texture = Ref{GLuint}(0) # Define a reference to hold the texture ID
+    glGenTextures(1, texture) # Generate one texture and store the ID in texture
+    # Use the texture ID in subsequent calls, e.g., binding the texture
+    glBindTexture(GL_TEXTURE_2D, texture[])
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST)
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST)
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
+
+    w.glfw = [window, texture, shaderProgram, VAO, VBO, EBO]
+  end
 
   # `redraw` sets the size of the picture for each frame. Another window's may be the one that OpenGL draws to now.
   GLFW.SetFramebufferSizeCallback(window, function(window, width, height)
@@ -803,8 +854,6 @@ show!(w::AbstractWindow) = begin
   GLFW.SetWindowCloseCallback(window, _ -> wake!())
   listen_for_quit!()
 
-  w.glfw = [window, texture, shaderProgram, VAO, VBO, EBO]
-
   # When the size asked for doesn't fit on the screen, macOS moves the window
   # and makes it smaller as it's placed and shown. That happens before the
   # callbacks above are set, so they don't tell `w`. Without this, each frame
@@ -814,7 +863,7 @@ show!(w::AbstractWindow) = begin
   sx, sy = win_scale(w)
   sync_position!(w, Vec2{px}(px(place.x / sx), px(place.y / sy)))
   sync_size!(w, Vec2{px}(px(room.width / sx), px(room.height / sy)))
-  glViewport(0, 0, GLFW.GetFramebufferSize(window)...)
+  metal || glViewport(0, 0, GLFW.GetFramebufferSize(window)...)
 
   isnothing(w.cursor) || GLFW.SetCursor(window, w.cursor.glfw)
   w.screen = getscreen(w)
@@ -861,6 +910,26 @@ like `drawing` in skia.jl does. Then there are no pixels to send to the card.
 struct Drawn end
 
 redraw(w::AbstractWindow) = begin
+  if is_metal_window(w)
+    mw = metal_windows[objectid(w)]
+    image = invokelatest(frame, w)
+    if image isa Drawn
+      MetalBridge.window_present(mw)
+    elseif image !== nothing
+      fb = GLFW.GetFramebufferSize(w.glfw[1])
+      (fb.width > 0 && fb.height > 0) && MetalBridge.window_resize(mw, Int(fb.width), Int(fb.height))
+      if image isa SkiaFrame
+        h, w_img = size(image)
+        pixels = parent(parent(parent(image)))::Vector{UInt32}
+        MetalBridge.window_present_pixels(mw, pixels, w_img, h; is_bgra=true, by_column=false)
+      else
+        h, w_img = size(image)
+        pixels = image isa Matrix{RGBA{Colors.N0f8}} ? image : unpack.(image)
+        MetalBridge.window_present_pixels(mw, pixels, w_img, h; is_bgra=false, by_column=true)
+      end
+    end
+    return
+  end
   window, texture, shaderProgram, VAO, VBO, EBO = w.glfw
   GLFW.MakeContextCurrent(window)
   glViewport(0, 0, GLFW.GetFramebufferSize(window)...)
@@ -880,22 +949,31 @@ end
 
 """
 Called just before window `w` leaves the screen, while its OpenGL context is
-the current one. skia.jl lets go of what it drew the window with.
+the current one (or before its Metal window is destroyed). skia.jl lets go of
+what it drew the window with.
 """
 drop_gpu!(w) = nothing
 
 "Take window `w` off the screen, and tell it with `onclose`"
 shut!(w::AbstractWindow) = begin
-  window, texture, shaderProgram, VAO, VBO, EBO = w.glfw
-  # What a window drew with belongs to that window
-  GLFW.MakeContextCurrent(window)
-  glDeleteTextures(1, [texture[]])
-  glDeleteVertexArrays(1, [VAO[]])
-  glDeleteBuffers(1, [VBO[]])
-  glDeleteBuffers(1, [EBO[]])
-  glDeleteProgram(shaderProgram)
-  invokelatest(drop_gpu!, w)
-  GLFW.DestroyWindow(window)
+  if is_metal_window(w)
+    window = w.glfw[1]
+    invokelatest(drop_gpu!, w)
+    mw = pop!(metal_windows, objectid(w))
+    MetalBridge.window_destroy(mw)
+    GLFW.DestroyWindow(window)
+  else
+    window, texture, shaderProgram, VAO, VBO, EBO = w.glfw
+    # What a window drew with belongs to that window
+    GLFW.MakeContextCurrent(window)
+    glDeleteTextures(1, [texture[]])
+    glDeleteVertexArrays(1, [VAO[]])
+    glDeleteBuffers(1, [VBO[]])
+    glDeleteBuffers(1, [EBO[]])
+    glDeleteProgram(shaderProgram)
+    invokelatest(drop_gpu!, w)
+    GLFW.DestroyWindow(window)
+  end
   empty!(w.glfw)
   filter!(o -> o !== w, windows)
   delete!(stale, objectid(w))
@@ -960,4 +1038,4 @@ function getscreen(w::AbstractWindow)
 end
 
 export Window, AbstractWindow, frame, redraw, onkey, KeyPress, KeyRelease, Keys, MouseMove, Typed, ontype, onopen, onclose, onmouse, onmouseleave, onresize,
-       onreposition, Cursor, Screen, stale!, front!, win_scale, cursor_pos
+       onreposition, Cursor, Screen, stale!, front!, win_scale, cursor_pos, set_opaque!, is_metal_window, use_metal, metal_windows
