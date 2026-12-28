@@ -47,11 +47,14 @@ const PURPLE = (110, 40, 190, 255)
 const YELLOW = (240, 220, 30, 255)
 
 const w_metal = Window(title="metal window test", size=Vec2{px}(300px, 200px), position=Vec2{px}(60px, 60px))
+const w_metal2 = Window(title="metal second window test", size=Vec2{px}(200px, 140px), position=Vec2{px}(120px, 120px))
 const w_cpu = Window(title="metal cpu test", size=Vec2{px}(240px, 160px), position=Vec2{px}(100px, 100px))
 const w_gl = Window(title="gl fallback test", size=Vec2{px}(240px, 160px), position=Vec2{px}(140px, 140px))
 
+const CUSTOM_CACHE_LIMIT = 24 * 1024 * 1024
 const metal_step = Ref(0)
 const metal_results = Dict{Symbol,Any}()
+const metal2_results = Dict{Symbol,Any}()
 const cpu_step = Ref(0)
 const cpu_results = Dict{Symbol,Any}()
 const gl_results = Dict{Symbol,Any}()
@@ -81,6 +84,8 @@ MiniFB.frame(w::Window) = begin
       metal_results[:px_sq1] = read_metal_px(w, 40, 40)
       metal_results[:opaque_false] = set_opaque!(w, false)
       metal_results[:opaque_true] = set_opaque!(w, true)
+      metal_results[:orig_cache_limit] = SK.gpu_cache_limit(w)
+      SK.set_gpu_cache_limit!(w, CUSTOM_CACHE_LIMIT)
       MiniFB.stale!(w)
       return out
     elseif step == 2
@@ -119,6 +124,15 @@ MiniFB.frame(w::Window) = begin
       end
       return out
     end
+  elseif w === w_metal2
+    out = drawing(w) do canvas, size
+      SK.Skia.sk_canvas_clear(canvas, 0xffff8000)
+    end
+    metal2_results[:is_metal] = is_metal_window(w)
+    metal2_results[:cache_limit] = SK.gpu_cache_limit(w)
+    SK.set_gpu_cache_limit!(w, metal_results[:orig_cache_limit])
+    close(w)
+    return out
   elseif w === w_cpu
     cpu_step[] += 1
     step = cpu_step[]
@@ -165,6 +179,10 @@ MiniFB.frame(w::Window) = begin
     gl_results[:backend] = g.backend
     gl_results[:nsgl_ctx] = glfw_nsgl_context(w.glfw[1])
     gl_results[:opaque_ret] = set_opaque!(w, false)
+    gl_results[:is_metal_ctx] = SK.is_metal_context(g.context)
+    gl_results[:offscreen_ctx_after_check] = MB.cached_offscreen_ctx[]
+    gl_results[:gl_cache_limit] = SK.gpu_cache_limit(g.context)
+    gl_results[:offscreen_ctx_after_limit] = MB.cached_offscreen_ctx[]
     gl_results[:px_bg] = read_gl_px(w, 150, 100)
     gl_results[:px_sq] = read_gl_px(w, 40, 40)
     close(w)
@@ -174,22 +192,10 @@ MiniFB.frame(w::Window) = begin
 end
 
 if Sys.isapple() && metal_available()
-  @testset "skia.jl Metal forwarding helpers" begin
-    @test metal_available()
-    @test metal_device() != C_NULL
-    @test metal_queue() != C_NULL
-    @test metal_window_context() != C_NULL
-    @test metal_offscreen_context() != C_NULL
-    buf = zeros(UInt8, 4 * 4 * 4)
-    ok = with_metal_surface(4, 4; srgb=true) do off
-      SK.Skia.sk_canvas_clear(off.canvas, 0xff2040e0)
-      metal_offscreen_read!(off, buf; premul=false)
-    end
-    @test ok === true
-    @test (Int(buf[1]), Int(buf[2]), Int(buf[3]), Int(buf[4])) == (32, 64, 224, 255)
-  end
-
+  # Exercise Metal windows and GL fallback before calling metal_offscreen_context()
+  # so we can assert is_metal_context(gl_ctx) never lazily initializes cached_offscreen_ctx.
   open(w_metal)
+  open(w_metal2)
 
   @testset "Metal window creation, zero OpenGL context, opaque toggle" begin
     @test metal_results[:is_metal] === true
@@ -203,6 +209,11 @@ if Sys.isapple() && metal_available()
     @test metal_results[:opaque_true] === true
     @test isempty(MiniFB.metal_windows)
     @test isempty(SK.gpus)
+  end
+
+  @testset "Second Metal window preserves custom cache limit on shared context" begin
+    @test metal2_results[:is_metal] === true
+    @test metal2_results[:cache_limit] == CUSTOM_CACHE_LIMIT
   end
 
   @testset "Metal retained dirty-rect update and GPU scroll_blit" begin
@@ -249,9 +260,28 @@ if Sys.isapple() && metal_available()
     @test gl_results[:backend] === :gl
     @test gl_results[:nsgl_ctx] != C_NULL
     @test gl_results[:opaque_ret] === false
+    @test gl_results[:is_metal_ctx] === false
+    @test gl_results[:offscreen_ctx_after_check] == C_NULL
+    @test gl_results[:gl_cache_limit] > 0
+    @test gl_results[:offscreen_ctx_after_limit] == C_NULL
     @test gl_results[:px_bg] == ORANGE
     @test gl_results[:px_sq] == BLUE
     @test isempty(MiniFB.metal_windows)
     @test isempty(SK.gpus)
+  end
+
+  @testset "skia.jl Metal forwarding helpers" begin
+    @test metal_available()
+    @test metal_device() != C_NULL
+    @test metal_queue() != C_NULL
+    @test metal_window_context() != C_NULL
+    @test metal_offscreen_context() != C_NULL
+    buf = zeros(UInt8, 4 * 4 * 4)
+    ok = with_metal_surface(4, 4; srgb=true) do off
+      SK.Skia.sk_canvas_clear(off.canvas, 0xff2040e0)
+      metal_offscreen_read!(off, buf; premul=false)
+    end
+    @test ok === true
+    @test (Int(buf[1]), Int(buf[2]), Int(buf[3]), Int(buf[4])) == (32, 64, 224, 255)
   end
 end

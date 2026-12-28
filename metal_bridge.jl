@@ -68,6 +68,7 @@ const SYMBOL_NAMES = (
 )
 
 const cached = Ref{Union{Nothing,Tuple{String,Ptr{Cvoid},Symbols}}}(nothing)
+const cached_window_ctx = Ref{Ptr{Skia.gr_direct_context_t}}(C_NULL)
 const cached_offscreen_ctx = Ref{Ptr{Skia.gr_direct_context_t}}(C_NULL)
 const RESOLVE_LOCK = ReentrantLock()
 const OFFSCREEN_LOCK = ReentrantLock()
@@ -75,6 +76,7 @@ const OFFSCREEN_LOCK = ReentrantLock()
 function reset!()
   lock(RESOLVE_LOCK) do
     cached[] = nothing
+    cached_window_ctx[] = Ptr{Skia.gr_direct_context_t}(C_NULL)
     cached_offscreen_ctx[] = Ptr{Skia.gr_direct_context_t}(C_NULL)
   end
   nothing
@@ -82,6 +84,7 @@ end
 
 __init__() = begin
   cached[] = nothing
+  cached_window_ctx[] = Ptr{Skia.gr_direct_context_t}(C_NULL)
   cached_offscreen_ctx[] = Ptr{Skia.gr_direct_context_t}(C_NULL)
   nothing
 end
@@ -140,8 +143,10 @@ end
 
 function window_context(; path=library())
   s = resolve(path)
-  s === nothing ? Ptr{Skia.gr_direct_context_t}(C_NULL) :
-    ccall(s.window_context, Ptr{Skia.gr_direct_context_t}, ())
+  s === nothing && return Ptr{Skia.gr_direct_context_t}(C_NULL)
+  ctx = ccall(s.window_context, Ptr{Skia.gr_direct_context_t}, ())
+  cached_window_ctx[] = ctx
+  ctx
 end
 
 function offscreen_context(; path=library())

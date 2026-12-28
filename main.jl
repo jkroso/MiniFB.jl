@@ -913,20 +913,21 @@ redraw(w::AbstractWindow) = begin
   if is_metal_window(w)
     mw = metal_windows[objectid(w)]
     image = invokelatest(frame, w)
+    image === nothing && return
+    fb = GLFW.GetFramebufferSize(w.glfw[1])
+    (fb.width <= 0 || fb.height <= 0) && return
     if image isa Drawn
       MetalBridge.window_present(mw)
-    elseif image !== nothing
-      fb = GLFW.GetFramebufferSize(w.glfw[1])
-      (fb.width > 0 && fb.height > 0) && MetalBridge.window_resize(mw, Int(fb.width), Int(fb.height))
-      if image isa SkiaFrame
-        h, w_img = size(image)
-        pixels = parent(parent(parent(image)))::Vector{UInt32}
-        MetalBridge.window_present_pixels(mw, pixels, w_img, h; is_bgra=true, by_column=false)
-      else
-        h, w_img = size(image)
-        pixels = image isa Matrix{RGBA{Colors.N0f8}} ? image : unpack.(image)
-        MetalBridge.window_present_pixels(mw, pixels, w_img, h; is_bgra=false, by_column=true)
-      end
+    elseif image isa SkiaFrame
+      MetalBridge.window_resize(mw, Int(fb.width), Int(fb.height))
+      h, w_img = size(image)
+      pixels = parent(parent(parent(image)))::Vector{UInt32}
+      MetalBridge.window_present_pixels(mw, pixels, w_img, h; is_bgra=true, by_column=false)
+    else
+      MetalBridge.window_resize(mw, Int(fb.width), Int(fb.height))
+      h, w_img = size(image)
+      pixels = image isa Matrix{RGBA{Colors.N0f8}} ? image : unpack.(image)
+      MetalBridge.window_present_pixels(mw, pixels, w_img, h; is_bgra=false, by_column=true)
     end
     return
   end

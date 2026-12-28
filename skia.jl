@@ -321,16 +321,21 @@ init_gpu_cache_fns!() = begin
   nothing
 end
 
+const metal_cache_initialized = Ref(false)
+
 is_metal_context(context::Ptr{Skia.gr_direct_context_t}) = begin
   (context == C_NULL || MetalBridge.cached[] === nothing) && return false
+  context == MetalBridge.cached_window_ctx[] && return true
   context == MetalBridge.cached_offscreen_ctx[] && return true
-  any(g -> g.backend === :metal && g.context == context, values(gpus)) && return true
-  context == MetalBridge.window_context() || context == MetalBridge.offscreen_context()
+  any(g -> g.backend === :metal && g.context == context, values(gpus))
 end
 
 "Set the maximum bytes of GPU resources Skia may cache for `context`."
 set_gpu_cache_limit!(context::Ptr{Skia.gr_direct_context_t}, bytes::Integer) = begin
-  is_metal_context(context) && return MetalBridge.set_cache_limit!(context, bytes)
+  if is_metal_context(context)
+    context == MetalBridge.cached_window_ctx[] && (metal_cache_initialized[] = true)
+    return MetalBridge.set_cache_limit!(context, bytes)
+  end
   fn = gpu_cache_fns.set_limit
   (context == C_NULL || fn == C_NULL) && return nothing
   ccall(fn, Cvoid, (Ptr{Skia.gr_direct_context_t}, Csize_t), context, Csize_t(max(0, bytes)))
@@ -477,7 +482,10 @@ gpu!(w::AbstractWindow) = begin
       return nothing
     end
     if g === nothing
-      MetalBridge.set_cache_limit!(ctx, gpu_cache_bytes[])
+      if !metal_cache_initialized[]
+        MetalBridge.set_cache_limit!(ctx, gpu_cache_bytes[])
+        metal_cache_initialized[] = true
+      end
       g = gpus[id] = GPU(ctx, C_NULL, C_NULL, C_NULL, false, (0, 0), time(), :metal, mw)
     end
     if g.size != size || g.retained != MetalBridge.window_retained_surface(mw)
@@ -780,6 +788,7 @@ function __init__()
   empty!(buffers)
   empty!(room)
   empty!(cpu_valid)
+  metal_cache_initialized[] = false
   src_paint[] = C_NULL
   _fill_paint[] = C_NULL
   _stroke_paint[] = C_NULL
