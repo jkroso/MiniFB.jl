@@ -1,0 +1,482 @@
+// ObjC++ Metal-Skia bridge for MiniFB.jl on macOS.
+// Owns the shared MTLDevice, MTLCommandQueue, Skia GrDirectContexts,
+// per-window CAMetalLayer + retained SkSurface, offscreen surfaces,
+// zero-copy MTLTexture -> SkImage wrapping, and GPU resource cache controls.
+#import <Foundation/Foundation.h>
+#import <AppKit/AppKit.h>
+#import <QuartzCore/CAMetalLayer.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <Metal/Metal.h>
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <vector>
+
+#include "include/core/SkAlphaType.h"
+#include "include/core/SkBlendMode.h"
+#include "include/core/SkCanvas.h"
+#include "include/core/SkColorSpace.h"
+#include "include/core/SkColorType.h"
+#include "include/core/SkImage.h"
+#include "include/core/SkImageInfo.h"
+#include "include/core/SkPaint.h"
+#include "include/core/SkPixmap.h"
+#include "include/core/SkRect.h"
+#include "include/core/SkSamplingOptions.h"
+#include "include/core/SkSurface.h"
+#include "include/gpu/ganesh/GrBackendSurface.h"
+#include "include/gpu/ganesh/GrDirectContext.h"
+#include "include/gpu/ganesh/SkImageGanesh.h"
+#include "include/gpu/ganesh/SkSurfaceGanesh.h"
+#include "include/gpu/ganesh/mtl/GrMtlBackendContext.h"
+#include "include/gpu/ganesh/mtl/GrMtlBackendSurface.h"
+#include "include/gpu/ganesh/mtl/GrMtlDirectContext.h"
+
+namespace {
+
+struct MetalRuntime {
+  id<MTLDevice> device = nil;
+  id<MTLCommandQueue> queue = nil;
+  sk_sp<GrDirectContext> window_ctx;
+  sk_sp<GrDirectContext> offscreen_ctx;
+  std::mutex offscreen_mu;
+
+  MetalRuntime() {
+    @autoreleasepool {
+      device = MTLCreateSystemDefaultDevice();
+      if (device) {
+        queue = [device newCommandQueue];
+      }
+    }
+  }
+
+  sk_sp<GrDirectContext> make_context() {
+    if (!device || !queue) return nullptr;
+    GrMtlBackendContext backend;
+    backend.fDevice.retain((__bridge const void *)device);
+    backend.fQueue.retain((__bridge const void *)queue);
+    return GrDirectContexts::MakeMetal(backend);
+  }
+
+  GrDirectContext *window_context() {
+    if (!window_ctx) {
+      window_ctx = make_context();
+    }
+    return window_ctx.get();
+  }
+
+  GrDirectContext *offscreen_context_locked() {
+    if (!offscreen_ctx) {
+      offscreen_ctx = make_context();
+    }
+    return offscreen_ctx.get();
+  }
+
+  GrDirectContext *offscreen_context() {
+    std::lock_guard<std::mutex> guard(offscreen_mu);
+    return offscreen_context_locked();
+  }
+};
+
+// Intentionally leaked singleton to avoid static destructor ordering issues
+// against Metal/ObjC runtime teardown on process exit.
+MetalRuntime &runtime() {
+  static MetalRuntime *rt = new MetalRuntime();
+  return *rt;
+}
+
+sk_sp<SkSurface> make_retained_surface(GrDirectContext *ctx, int w, int h) {
+  if (!ctx || w <= 0 || h <= 0) return nullptr;
+  auto info = SkImageInfo::Make(w, h, kBGRA_8888_SkColorType, kPremul_SkAlphaType,
+                                SkColorSpace::MakeSRGB());
+  return SkSurfaces::RenderTarget(ctx, skgpu::Budgeted::kNo, info, 1,
+                                  kTopLeft_GrSurfaceOrigin, nullptr);
+}
+
+}  // namespace
+
+struct MetalWindow {
+  __weak NSView *view = nil;
+  CAMetalLayer *layer = nil;
+  sk_sp<SkSurface> retained;
+  int width = 0;
+  int height = 0;
+};
+
+struct OffscreenSurface {
+  // Keep lock declared before surface so ~SkSurface() runs while offscreen_mu is held.
+  std::unique_lock<std::mutex> lock;
+  sk_sp<SkSurface> surface;
+  SkImageInfo info;
+};
+
+// ---------------------------------------------------------------------------
+// Shared Metal runtime accessors
+// ---------------------------------------------------------------------------
+
+extern "C" void *minifb_metal_device() {
+  @autoreleasepool {
+    return (__bridge void *)runtime().device;
+  }
+}
+
+extern "C" void *minifb_metal_queue() {
+  @autoreleasepool {
+    return (__bridge void *)runtime().queue;
+  }
+}
+
+extern "C" GrDirectContext *minifb_metal_window_context() {
+  @autoreleasepool {
+    return runtime().window_context();
+  }
+}
+
+extern "C" GrDirectContext *minifb_metal_offscreen_context() {
+  @autoreleasepool {
+    return runtime().offscreen_context();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Window lifecycle
+// ---------------------------------------------------------------------------
+
+extern "C" MetalWindow *minifb_metal_window_create(void *nswindow_ptr, int w, int h) {
+  @autoreleasepool {
+    if (!nswindow_ptr || w <= 0 || h <= 0) return nullptr;
+    auto &rt = runtime();
+    GrDirectContext *ctx = rt.window_context();
+    if (!rt.device || !rt.queue || !ctx) return nullptr;
+
+    NSWindow *window = (__bridge NSWindow *)nswindow_ptr;
+    NSView *view = [window contentView];
+    if (!view) return nullptr;
+
+    CAMetalLayer *layer = [CAMetalLayer layer];
+    layer.device = rt.device;
+    layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (cs) {
+      layer.colorspace = cs;
+      CGColorSpaceRelease(cs);
+    }
+    layer.displaySyncEnabled = YES;
+    layer.framebufferOnly = YES;
+    layer.opaque = YES;
+    layer.drawableSize = CGSizeMake(w, h);
+    CGFloat scale = window.backingScaleFactor;
+    if (scale > 0) layer.contentsScale = scale;
+
+    auto retained = make_retained_surface(ctx, w, h);
+    if (!retained) return nullptr;
+
+    // Setting layer before wantsLayer makes view a layer-hosting NSView.
+    view.layer = layer;
+    view.wantsLayer = YES;
+
+    auto mw = std::make_unique<MetalWindow>();
+    mw->view = view;
+    mw->layer = layer;
+    mw->retained = std::move(retained);
+    mw->width = w;
+    mw->height = h;
+    return mw.release();
+  }
+}
+
+extern "C" bool minifb_metal_window_resize(MetalWindow *mw, int w, int h) {
+  @autoreleasepool {
+    if (!mw || !mw->layer || w <= 0 || h <= 0) return false;
+    GrDirectContext *ctx = runtime().window_context();
+    if (!ctx) return false;
+
+    if (mw->width == w && mw->height == h && mw->retained) {
+      mw->layer.drawableSize = CGSizeMake(w, h);
+      return true;
+    }
+
+    auto next = make_retained_surface(ctx, w, h);
+    if (!next) return false;
+
+    mw->layer.drawableSize = CGSizeMake(w, h);
+    NSView *view = mw->view;
+    if (view && view.window) {
+      CGFloat scale = view.window.backingScaleFactor;
+      if (scale > 0) mw->layer.contentsScale = scale;
+    }
+    mw->retained = std::move(next);
+    mw->width = w;
+    mw->height = h;
+    return true;
+  }
+}
+
+extern "C" void minifb_metal_window_set_opaque(MetalWindow *mw, bool opaque) {
+  @autoreleasepool {
+    if (!mw || !mw->layer) return;
+    mw->layer.opaque = opaque ? YES : NO;
+  }
+}
+
+extern "C" SkSurface *minifb_metal_window_retained_surface(MetalWindow *mw) {
+  @autoreleasepool {
+    return mw ? mw->retained.get() : nullptr;
+  }
+}
+
+extern "C" bool minifb_metal_window_present(MetalWindow *mw) {
+  @autoreleasepool {
+    if (!mw || !mw->layer || !mw->retained) return false;
+    auto &rt = runtime();
+    GrDirectContext *ctx = rt.window_context();
+    if (!ctx || !rt.queue) return false;
+
+    id<CAMetalDrawable> drawable = [mw->layer nextDrawable];
+    if (!drawable) return false;
+    id<MTLTexture> tex = drawable.texture;
+    if (!tex) return false;
+
+    int dw = static_cast<int>(tex.width);
+    int dh = static_cast<int>(tex.height);
+    if (dw <= 0 || dh <= 0) return false;
+
+    GrMtlTextureInfo tex_info;
+    tex_info.fTexture.retain((__bridge const void *)tex);
+    auto target = GrBackendRenderTargets::MakeMtl(dw, dh, tex_info);
+    auto dst = SkSurfaces::WrapBackendRenderTarget(
+        ctx, target, kTopLeft_GrSurfaceOrigin,
+        kBGRA_8888_SkColorType, SkColorSpace::MakeSRGB(), nullptr);
+    if (!dst) return false;
+
+    auto snap = mw->retained->makeImageSnapshot();
+    if (!snap) return false;
+
+    SkPaint paint;
+    paint.setBlendMode(SkBlendMode::kSrc);
+    if (dw == mw->width && dh == mw->height) {
+      dst->getCanvas()->drawImage(snap, 0, 0, SkSamplingOptions(), &paint);
+    } else {
+      dst->getCanvas()->drawImageRect(
+          snap,
+          SkRect::MakeIWH(mw->width, mw->height),
+          SkRect::MakeIWH(dw, dh),
+          SkSamplingOptions(SkFilterMode::kLinear),
+          &paint,
+          SkCanvas::kFast_SrcRectConstraint);
+    }
+
+    snap.reset();
+    dst.reset();
+
+    ctx->flush();
+    if (!ctx->submit(GrSyncCpu::kNo)) return false;
+
+    id<MTLCommandBuffer> cb = [rt.queue commandBuffer];
+    if (!cb) return false;
+    [cb presentDrawable:drawable];
+    [cb commit];
+    return true;
+  }
+}
+
+extern "C" bool minifb_metal_window_present_pixels(
+    MetalWindow *mw, const void *pixels, int src_w, int src_h, bool is_bgra, bool by_column) {
+  @autoreleasepool {
+    if (!mw || !mw->retained || !pixels || src_w <= 0 || src_h <= 0) return false;
+
+    std::vector<uint32_t> transposed;
+    const void *row_pixels = pixels;
+    if (by_column) {
+      const auto *src = static_cast<const uint32_t *>(pixels);
+      transposed.resize(static_cast<size_t>(src_w) * static_cast<size_t>(src_h));
+      for (int y = 0; y < src_h; ++y) {
+        size_t row_off = static_cast<size_t>(y) * static_cast<size_t>(src_w);
+        for (int x = 0; x < src_w; ++x) {
+          transposed[row_off + static_cast<size_t>(x)] =
+              src[static_cast<size_t>(x) * static_cast<size_t>(src_h) + static_cast<size_t>(y)];
+        }
+      }
+      row_pixels = transposed.data();
+    }
+
+    SkColorType ct = is_bgra ? kBGRA_8888_SkColorType : kRGBA_8888_SkColorType;
+    SkAlphaType at = is_bgra ? kPremul_SkAlphaType : kUnpremul_SkAlphaType;
+    auto src_info = SkImageInfo::Make(src_w, src_h, ct, at, SkColorSpace::MakeSRGB());
+    SkPixmap pixmap(src_info, row_pixels, static_cast<size_t>(src_w) * 4);
+
+    if (src_w == mw->width && src_h == mw->height) {
+      mw->retained->writePixels(pixmap, 0, 0);
+    } else {
+      auto img = SkImages::RasterFromPixmapCopy(pixmap);
+      if (!img) return false;
+      SkPaint paint;
+      paint.setBlendMode(SkBlendMode::kSrc);
+      SkCanvas *canvas = mw->retained->getCanvas();
+      canvas->save();
+      canvas->resetMatrix();
+      canvas->drawImageRect(
+          img,
+          SkRect::MakeIWH(src_w, src_h),
+          SkRect::MakeIWH(mw->width, mw->height),
+          SkSamplingOptions(SkFilterMode::kNearest),
+          &paint,
+          SkCanvas::kFast_SrcRectConstraint);
+      canvas->restore();
+    }
+
+    return minifb_metal_window_present(mw);
+  }
+}
+
+extern "C" bool minifb_metal_window_read_pixel(MetalWindow *mw, int x, int y, uint8_t out_rgba[4]) {
+  @autoreleasepool {
+    if (!mw || !mw->retained || !out_rgba) return false;
+    if (x < 0 || y < 0 || x >= mw->width || y >= mw->height) return false;
+    auto dst_info = SkImageInfo::Make(1, 1, kRGBA_8888_SkColorType, kUnpremul_SkAlphaType,
+                                      SkColorSpace::MakeSRGB());
+    return mw->retained->readPixels(dst_info, out_rgba, 4, x, y);
+  }
+}
+
+extern "C" void minifb_metal_window_destroy(MetalWindow *mw) {
+  @autoreleasepool {
+    if (!mw) return;
+    mw->retained.reset();
+    NSView *view = mw->view;
+    if (view && view.layer == mw->layer) {
+      view.layer = nil;
+    }
+    mw->layer = nil;
+    delete mw;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-copy MTLTexture -> SkImage wrapping
+// ---------------------------------------------------------------------------
+
+extern "C" SkImage *minifb_metal_wrap_texture(
+    GrDirectContext *ctx, void *mtl_texture, int w, int h, bool srgb, bool is_bgra) {
+  @autoreleasepool {
+    if (!ctx || !mtl_texture || w <= 0 || h <= 0) return nullptr;
+    GrMtlTextureInfo info;
+    info.fTexture.retain(mtl_texture);
+    auto backend_tex = GrBackendTextures::MakeMtl(w, h, skgpu::Mipmapped::kNo, info);
+    if (!backend_tex.isValid()) return nullptr;
+    SkColorType ct = is_bgra ? kBGRA_8888_SkColorType : kRGBA_8888_SkColorType;
+    sk_sp<SkColorSpace> cs = srgb ? SkColorSpace::MakeSRGB() : nullptr;
+    auto img = SkImages::BorrowTextureFrom(
+        ctx, backend_tex, kTopLeft_GrSurfaceOrigin, ct, kPremul_SkAlphaType, std::move(cs));
+    return img.release();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Offscreen surfaces
+// ---------------------------------------------------------------------------
+
+extern "C" OffscreenSurface *minifb_metal_offscreen_create(
+    int w, int h, bool srgb, bool use_window_ctx) {
+  @autoreleasepool {
+    if (w <= 0 || h <= 0) return nullptr;
+    auto &rt = runtime();
+    std::unique_lock<std::mutex> lock;
+    GrDirectContext *ctx = nullptr;
+    if (use_window_ctx) {
+      ctx = rt.window_context();
+    } else {
+      lock = std::unique_lock<std::mutex>(rt.offscreen_mu);
+      ctx = rt.offscreen_context_locked();
+    }
+    if (!ctx) return nullptr;
+    sk_sp<SkColorSpace> cs = srgb ? SkColorSpace::MakeSRGB() : nullptr;
+    auto info = SkImageInfo::Make(w, h, kRGBA_8888_SkColorType, kPremul_SkAlphaType, std::move(cs));
+    auto surface = SkSurfaces::RenderTarget(
+        ctx, skgpu::Budgeted::kNo, info, 1, kTopLeft_GrSurfaceOrigin, nullptr);
+    if (!surface) return nullptr;
+    return new OffscreenSurface{std::move(lock), std::move(surface), info};
+  }
+}
+
+extern "C" SkSurface *minifb_metal_offscreen_surface(OffscreenSurface *s) {
+  @autoreleasepool {
+    return s ? s->surface.get() : nullptr;
+  }
+}
+
+extern "C" SkCanvas *minifb_metal_offscreen_canvas(OffscreenSurface *s) {
+  @autoreleasepool {
+    return (s && s->surface) ? s->surface->getCanvas() : nullptr;
+  }
+}
+
+extern "C" bool minifb_metal_offscreen_read(
+    OffscreenSurface *s, void *rgba, size_t bytes, bool premul) {
+  @autoreleasepool {
+    if (!s || !s->surface || !rgba) return false;
+    SkAlphaType at = premul ? kPremul_SkAlphaType : kUnpremul_SkAlphaType;
+    auto dst_info = s->info.makeAlphaType(at);
+    if (bytes < dst_info.computeMinByteSize()) return false;
+    return s->surface->readPixels(dst_info, rgba, dst_info.minRowBytes(), 0, 0);
+  }
+}
+
+extern "C" void minifb_metal_offscreen_destroy(OffscreenSurface *s) {
+  @autoreleasepool {
+    delete s;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Direct C++ GPU resource cache controls
+// ---------------------------------------------------------------------------
+
+extern "C" void minifb_metal_set_cache_limit(GrDirectContext *ctx, size_t bytes) {
+  @autoreleasepool {
+    if (ctx) ctx->setResourceCacheLimit(bytes);
+  }
+}
+
+extern "C" size_t minifb_metal_get_cache_limit(GrDirectContext *ctx) {
+  @autoreleasepool {
+    return ctx ? ctx->getResourceCacheLimit() : 0;
+  }
+}
+
+extern "C" void minifb_metal_get_cache_usage(
+    GrDirectContext *ctx, int *count, size_t *bytes, size_t *purgeable) {
+  @autoreleasepool {
+    if (!ctx) {
+      if (count) *count = 0;
+      if (bytes) *bytes = 0;
+      if (purgeable) *purgeable = 0;
+      return;
+    }
+    ctx->getResourceCacheUsage(count, bytes);
+    if (purgeable) *purgeable = ctx->getResourceCachePurgeableBytes();
+  }
+}
+
+extern "C" void minifb_metal_purge_unlocked(GrDirectContext *ctx, bool scratch_only) {
+  @autoreleasepool {
+    if (!ctx) return;
+    ctx->purgeUnlockedResources(
+        scratch_only ? GrPurgeResourceOptions::kScratchResourcesOnly
+                     : GrPurgeResourceOptions::kAllResources);
+  }
+}
+
+extern "C" void minifb_metal_deferred_cleanup(
+    GrDirectContext *ctx, int64_t unused_ms, bool scratch_only) {
+  @autoreleasepool {
+    if (!ctx) return;
+    ctx->performDeferredCleanup(
+        std::chrono::milliseconds(unused_ms),
+        scratch_only ? GrPurgeResourceOptions::kScratchResourcesOnly
+                     : GrPurgeResourceOptions::kAllResources);
+  }
+}
