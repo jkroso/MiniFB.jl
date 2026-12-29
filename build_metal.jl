@@ -1,7 +1,8 @@
 # julia --project=/path/to/project build_metal.jl
-# Compiles metal_bridge.mm and macos_window.mm into libminifb_skia_metal.dylib against Skia_jll.
+# Compiles metal_bridge.mm and macos_window.mm into libminifb_skia_metal.dylib against the project's Skia.
 # Skia_jll ships the binary without C++ headers, so we fetch and verify the
 # exact Skia source archive matching Skia_jll (reusing a cached archive when present).
+# A Skia that `build_skia.jl` built has its headers beside it.
 @use Downloads
 @use SHA: sha256
 @use Skia
@@ -39,20 +40,21 @@ end
 
 function compile(out=default_path(); bundled=false)
   Sys.isapple() || error("Building the Metal bridge requires macOS")
-  Base.pkgversion(Skia.Skia_jll) == MetalBridge.SKIA_VERSION ||
+  own = MetalBridge.OWN_SKIA
+  own !== nothing || Base.pkgversion(Skia.Skia_jll) == MetalBridge.SKIA_VERSION ||
     error("Update the Metal bridge headers to match the installed Skia_jll")
   out = abspath(out)
   libdir = dirname(Skia.libskia)
-  artifact = basename(dirname(libdir))
+  artifact = basename(Skia.Skia_jll.artifact_dir)   # a built app has either Skia in the package's folder
   rpath = bundled ? "@loader_path/../share/julia/artifacts/$artifact/lib" : libdir
-  archive = headers()
+  archive = own === nothing ? headers() : nothing
   sources = joinpath.(@__DIR__, MetalBridge.SOURCES)
   mkpath(dirname(out))
   mktempdir(dirname(out)) do tmp
-    run(`tar -xzf $archive -C $tmp --strip-components 1 skia-$REVISION/include skia-$REVISION/modules/skcms`)
+    own === nothing && run(`tar -xzf $archive -C $tmp --strip-components 1 skia-$REVISION/include skia-$REVISION/modules/skcms`)
     dylib = joinpath(tmp, MetalBridge.LIBRARY)
-    run(`clang++ -std=c++17 -O2 -fobjc-arc -Wall -Wextra -Wno-unused-parameter -DNDEBUG -DSK_GANESH -DSK_METAL
-         -mmacosx-version-min=12.0 -I$tmp -dynamiclib $sources -o $dylib
+    run(`clang++ -std=$(own === nothing ? "c++17" : "c++20") -O2 -fobjc-arc -Wall -Wextra -Wno-unused-parameter -DNDEBUG -DSK_GANESH -DSK_METAL
+         -mmacosx-version-min=12.0 -I$(something(own, tmp)) -dynamiclib $sources -o $dylib
          -L$libdir -lskia -framework Foundation -framework AppKit -framework QuartzCore
          -framework CoreGraphics -framework CoreVideo -framework Metal
          -Wl,-rpath,$rpath -Wl,-install_name,@rpath/$(MetalBridge.LIBRARY)`)

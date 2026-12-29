@@ -1,6 +1,7 @@
 @use "github.com/jkroso/Units.jl" Angle Radian
 @use "." AbstractWindow int flt Drawn drop_gpu! metal_windows is_metal_window framebuffer_size make_context_current
 @use "./metal_bridge" => MetalBridge
+@use "./shaping" core_font line_style with_line line_width caret_offsets glyph_runs GlyphRun samefont fontsize typeface_of release retain
 @use Colors...
 @use Skia
 @use ModernGL: GLint, glBindFramebuffer, GL_FRAMEBUFFER, glGetFramebufferAttachmentParameteriv, GL_STENCIL,
@@ -800,6 +801,12 @@ function __init__()
   init_gpu_cache_fns!()
 end
 
+"A Skia font that stands in for one that hasn't got some letter, and Core Text's font that it was made from"
+struct StandIn
+  core::Ptr{Cvoid}
+  raw::Ptr{Skia.sk_font_t}
+end
+
 mutable struct SkiaFont
   family::String
   weight::Skia.sk_font_style_weight_t
@@ -807,9 +814,22 @@ mutable struct SkiaFont
   size::Float32
   raw::Ptr{Skia.sk_font_t}
   metrics::NamedTuple{(:ascent,:descent,:capHeight,:xHeight),NTuple{4,Float64}}
+  core::Ptr{Cvoid}             # Core Text's font of the same letters, or C_NULL off the Mac
+  style::Ptr{Cvoid}            # what `with_line` takes to lay out text in it, or C_NULL
+  mono::Bool                   # every letter is as wide as the next
+  hinting::Union{Nothing,Skia.sk_font_hinting_t}   # what `font_hinting` was when it was made
+  standins::Vector{StandIn}    # the fonts of the letters that this one hasn't got, as they come up
 end
 
-cleanup(f::SkiaFont) = Skia.sk_font_delete(f.raw)
+cleanup(f::SkiaFont) = begin
+  Skia.sk_font_delete(f.raw)
+  foreach(f.standins) do s
+    Skia.sk_font_delete(s.raw)
+    release(s.core)
+  end
+  release(f.style)
+  release(f.core)
+end
 
 function _font_metrics(raw::Ptr{Skia.sk_font_t})
   m = Ref{Skia.sk_font_metrics_t}()
@@ -827,10 +847,17 @@ sets it before it makes its first font.
 """
 const font_hinting = Ref{Union{Nothing,Skia.sk_font_hinting_t}}(nothing)
 
-SkiaFont(family::String, weight::Skia.sk_font_style_weight_t, slant::Skia.sk_font_style_slant_t, size::Float32, raw::Ptr{Skia.sk_font_t}) = begin
-  font_hinting[] === nothing || Skia.sk_font_set_hinting(raw, font_hinting[])
-  SkiaFont(family, weight, slant, size, raw, _font_metrics(raw))
+# `typeface` is the one that `raw` was made from. Without it, Skia places the letters alone.
+SkiaFont(family::String, weight::Skia.sk_font_style_weight_t, slant::Skia.sk_font_style_slant_t, size::Float32,
+         raw::Ptr{Skia.sk_font_t}, typeface::Ptr{Skia.sk_typeface_t}=Ptr{Skia.sk_typeface_t}(C_NULL)) = begin
+  hinting = font_hinting[]
+  hint!(raw, hinting)
+  core = core_font(typeface, size)
+  mono = typeface != C_NULL && Skia.sk_typeface_is_fixed_pitch(typeface)
+  SkiaFont(family, weight, slant, size, raw, _font_metrics(raw), core, line_style(core), mono, hinting, StandIn[])
 end
+
+hint!(raw::Ptr{Skia.sk_font_t}, hinting) = (hinting === nothing || Skia.sk_font_set_hinting(raw, hinting); raw)
 
 function SkiaFont(family=Skia.getDefaultFont(), size=5mm, weight=Skia.SK_FONT_STYLE_WEIGHT_NORMAL, slant=Skia.SK_FONT_STYLE_SLANT_UPRIGHT)
   fontStyle = Skia.sk_fontstyle_new(Int32(weight), Int32(Skia.SK_FONT_STYLE_WIDTH_NORMAL), slant)
@@ -838,64 +865,124 @@ function SkiaFont(family=Skia.getDefaultFont(), size=5mm, weight=Skia.SK_FONT_ST
   Skia.sk_fontstyle_delete(fontStyle)
   size = flt(size)
   skfont = Skia.sk_font_new_with_values(typeface, size, 1.0f0, 0.0f0)
+  f = SkiaFont(family, weight, slant, size, skfont, typeface)
   typeface == C_NULL || Skia.sk_typeface_unref(typeface)
-  f = SkiaFont(family, weight, slant, size, skfont)
   finalizer(cleanup, f)
   f
+end
+
+# --- text --------------------------------------------------------------------
+#
+# Core Text places the letters on a Mac: see shaping.jl. `measure_width`,
+# `text`, `text_bounds` and `text_offsets` all ask it, so what's measured is
+# what's drawn. A blob that's made by hand with `sk_textblob_make_from_text`
+# has its letters side by side, so make it with `make_textblob` or draw it with `text`.
+
+"""
+True when Core Text places the letters of `s`. A font whose letters are all of
+one width has no pairs to move, so its plain text is left to Skia, which is
+quicker. That also keeps the arrows that some of them make of `->` out of code.
+"""
+shaped(font::SkiaFont, s::Union{String,SubString{String}}) = font.style != C_NULL && !(font.mono && isascii(s))
+
+const standin_lock = ReentrantLock()
+
+"The Skia font that draws the glyphs of Core Text's font `core`, in a line of text in `font`"
+drawn_with(font::SkiaFont, core::Ptr{Cvoid}) = begin
+  samefont(core, font.core) && return font.raw
+  @lock standin_lock begin
+    i = findfirst(s -> samefont(s.core, core), font.standins)
+    i === nothing || return font.standins[i].raw
+    typeface = typeface_of(core)
+    raw = hint!(Skia.sk_font_new_with_values(typeface, fontsize(core), 1f0, 0f0), font.hinting)
+    typeface == C_NULL || Skia.sk_typeface_unref(typeface)
+    push!(font.standins, StandIn(retain(core), raw))
+    raw
+  end
+end
+
+"A Skia text blob of `s`, or C_NULL when there's nothing to draw. The caller lets go of it with `sk_textblob_unref`."
+make_textblob(font::SkiaFont, s::String)::Ptr{Skia.sk_text_blob_t} = begin
+  shaped(font, s) || return GC.@preserve s Skia.sk_textblob_make_from_text(pointer(s), Csize_t(ncodeunits(s)), font.raw, Skia.SK_TEXT_ENCODING_UTF8)
+  with_line(font.style, s) do line
+    builder = Skia.sk_textblob_builder_new()
+    foreach(run -> add_run!(builder, drawn_with(font, run.font), run), glyph_runs(line))
+    blob = Skia.sk_textblob_builder_make(builder)
+    Skia.sk_textblob_builder_delete(builder)
+    blob
+  end
+end
+
+add_run!(builder, raw::Ptr{Skia.sk_font_t}, run::GlyphRun) = begin
+  n = length(run.glyphs)
+  n == 0 && return
+  room = unsafe_load(Skia.sk_textblob_builder_alloc_run_pos(builder, raw, Cint(n), C_NULL))
+  GC.@preserve run unsafe_copyto!(room.glyphs, pointer(run.glyphs), n)
+  for (i, (x, y)) in enumerate(run.places)
+    unsafe_store!(room.pos, Float32(x), 2i - 1)
+    unsafe_store!(room.pos, Float32(-y), 2i)   # Core Text measures up, and Skia down
+  end
 end
 
 mutable struct TextBlobHandle
   raw::Ptr{Skia.sk_text_blob_t}
   font::SkiaFont   # keep SkiaFont alive so `UInt(font.raw)` cannot be recycled while cached
+  bounds::Union{Nothing,Skia.sk_rect_t}   # the edges of its ink, once `text_bounds` has asked
+end
+
+TextBlobHandle(font::SkiaFont, s::String) = begin
+  h = TextBlobHandle(make_textblob(font, s), font, nothing)
+  finalizer(x -> (x.raw == C_NULL || (Skia.sk_textblob_unref(x.raw); x.raw = C_NULL)), h)
 end
 
 const _textblob_cache = Dict{Tuple{UInt,String},TextBlobHandle}()
 const TEXTBLOB_CACHE_MAX = 4096
 
 function cached_textblob(font::SkiaFont, s::String)
-  if Threads.threadid() == 1
-    key = (UInt(font.raw), s)
-    hit = get(_textblob_cache, key, nothing)
-    hit !== nothing && return hit
-    length(_textblob_cache) >= TEXTBLOB_CACHE_MAX && empty!(_textblob_cache)
-    raw = GC.@preserve s Skia.sk_textblob_make_from_text(pointer(s), Csize_t(ncodeunits(s)), font.raw, Skia.SK_TEXT_ENCODING_UTF8)
-    h = TextBlobHandle(raw, font)
-    finalizer(x -> (x.raw == C_NULL || (Skia.sk_textblob_unref(x.raw); x.raw = C_NULL)), h)
-    _textblob_cache[key] = h
-    return h
-  end
-  raw = GC.@preserve s Skia.sk_textblob_make_from_text(pointer(s), Csize_t(ncodeunits(s)), font.raw, Skia.SK_TEXT_ENCODING_UTF8)
-  h = TextBlobHandle(raw, font)
-  finalizer(x -> (x.raw == C_NULL || (Skia.sk_textblob_unref(x.raw); x.raw = C_NULL)), h)
-  h
+  Threads.threadid() == 1 || return TextBlobHandle(font, s)
+  key = (UInt(font.raw), s)
+  hit = get(_textblob_cache, key, nothing)
+  hit !== nothing && return hit
+  length(_textblob_cache) >= TEXTBLOB_CACHE_MAX && empty!(_textblob_cache)
+  _textblob_cache[key] = TextBlobHandle(font, s)
 end
 
-function text(canvas, pos, font, color, str)
+"""
+Draw `str` with the start of its first letter at `pos`, which is on the line
+that the letters stand on. Give it a Skia paint in place of a colour to draw
+with an outline, a shader or a blend mode of your own.
+"""
+text(canvas, pos, font, color, str) =
+  with_fill_paint(paint -> text(canvas, pos, font, paint, str), color, true)
+text(canvas, pos, font, paint::Ptr{Skia.sk_paint_t}, str) = begin
   s = str isa String ? str : String(str)
   isempty(s) && return nothing
   h = cached_textblob(font, s)
-  with_fill_paint(color, true) do paint
-    GC.@preserve h Skia.sk_canvas_draw_text_blob(canvas, h.raw, flt(pos[1]), flt(pos[2]), paint)
-  end
+  # A blob with no glyphs in it is C_NULL, as one of nothing but spaces can be
+  h.raw == C_NULL || GC.@preserve h Skia.sk_canvas_draw_text_blob(canvas, h.raw, flt(pos[1]), flt(pos[2]), paint)
   nothing
 end
 
 const _textwidth_cache = Dict{Tuple{UInt,String},Tuple{Float32,SkiaFont}}()
-const TEXTWIDTH_CACHE_MAX = 8192
+# Core Text takes about 10 µs to measure a text, so a list of many thousands of rows has to fit in here
+const TEXTWIDTH_CACHE_MAX = 65_536
+
+function width_of(font::SkiaFont, s::Union{String,SubString{String}})::Float32
+  shaped(font, s) && return with_line(line_width, font.style, String(s))
+  GC.@preserve s Skia.sk_font_measure_text(font.raw, pointer(s), UInt64(ncodeunits(s)), Skia.SK_TEXT_ENCODING_UTF8, C_NULL, C_NULL)
+end
 
 function measure_width(font::SkiaFont, str::Union{String,SubString{String}})::Float32
   isempty(str) && return 0f0
-  if Threads.threadid() == 1
-    s = str isa String ? str : String(str)
-    key = (UInt(font.raw), s)
-    hit = get(_textwidth_cache, key, nothing)
-    hit !== nothing && return hit[1]
-    length(_textwidth_cache) >= TEXTWIDTH_CACHE_MAX && empty!(_textwidth_cache)
-    w = GC.@preserve s Skia.sk_font_measure_text(font.raw, pointer(s), UInt64(ncodeunits(s)), Skia.SK_TEXT_ENCODING_UTF8, C_NULL, C_NULL)
-    _textwidth_cache[key] = (w, font)
-    return w
-  end
-  GC.@preserve str Skia.sk_font_measure_text(font.raw, pointer(str), UInt64(ncodeunits(str)), Skia.SK_TEXT_ENCODING_UTF8, C_NULL, C_NULL)
+  Threads.threadid() == 1 || return width_of(font, str)
+  s = str isa String ? str : String(str)
+  key = (UInt(font.raw), s)
+  hit = get(_textwidth_cache, key, nothing)
+  hit !== nothing && return hit[1]
+  length(_textwidth_cache) >= TEXTWIDTH_CACHE_MAX && empty!(_textwidth_cache)
+  w = width_of(font, s)
+  _textwidth_cache[key] = (w, font)
+  w
 end
 
 measure_width(font::SkiaFont, str::AbstractString)::Float32 = measure_width(font, String(str))
@@ -906,6 +993,19 @@ function measure_text(font::SkiaFont, str::AbstractString)
   return (text_width, descent - ascent)
 end
 
+"""
+Where a caret goes in `str`: how far from its left it is before the first
+letter, after the first, and so on to after the last. It isn't the same as the
+width of the letters before it. The `A` of `AV` is wider when it's alone, and
+Arabic goes from right to left.
+"""
+text_offsets(font::SkiaFont, str::AbstractString)::Vector{Float32} = begin
+  s = String(str)
+  isempty(s) && return Float32[0]
+  shaped(font, s) && return with_line(line -> caret_offsets(line, s), font.style, s)
+  Float32[0; cumsum(width_of(font, string(c)) for c in s)]
+end
+
 "Vertical font metrics from Skia, in the same units as `font.size`. `ascent` is
 negative (above baseline), `descent` is positive (below baseline)."
 font_metrics(font::SkiaFont) = font.metrics
@@ -914,13 +1014,38 @@ font_metrics(font::SkiaFont) = font.metrics
 to the draw position passed to `text()` — i.e. baseline at y=0, glyph origin at
 x=0. Side bearings show up as nonzero `left`/right whitespace inside the box."
 function text_bounds(font::SkiaFont, str::AbstractString)
-  bounds = Ref{Skia.sk_rect_t}()
-  GC.@preserve bounds begin
-    Skia.sk_font_measure_text(font.raw, pointer(str), UInt64(ncodeunits(str)),
-                              Skia.SK_TEXT_ENCODING_UTF8, pointer_from_objref(bounds), C_NULL)
-  end
-  r = bounds[]
+  s = String(str)
+  h = cached_textblob(font, s)
+  h.bounds === nothing && (h.bounds = ink_bounds(font, s))
+  r = h.bounds::Skia.sk_rect_t
   (left=Float64(r.left), top=Float64(r.top), right=Float64(r.right), bottom=Float64(r.bottom))
+end
+
+ink_bounds(font::SkiaFont, s::String)::Skia.sk_rect_t = begin
+  shaped(font, s) || return skia_bounds(font.raw, pointer(s), ncodeunits(s), Skia.SK_TEXT_ENCODING_UTF8, s)
+  with_line(font.style, s) do line
+    ink = nothing
+    for run in glyph_runs(line)
+      raw = drawn_with(font, run.font)
+      for (glyph, (x, y)) in zip(run.glyphs, run.places)
+        id = Ref(glyph)
+        r = GC.@preserve id skia_bounds(raw, pointer_from_objref(id), 2, Skia.SK_TEXT_ENCODING_GLYPH_ID, id)
+        r.right > r.left && r.bottom > r.top || continue   # a space has no ink
+        moved = Skia.sk_rect_t(r.left + Float32(x), r.top - Float32(y), r.right + Float32(x), r.bottom - Float32(y))
+        ink = ink === nothing ? moved : around(ink, moved)
+      end
+    end
+    something(ink, Skia.sk_rect_t(0f0, 0f0, 0f0, 0f0))
+  end
+end
+
+around(a::Skia.sk_rect_t, b::Skia.sk_rect_t) = Skia.sk_rect_t(min(a.left, b.left), min(a.top, b.top), max(a.right, b.right), max(a.bottom, b.bottom))
+
+"The edges of the ink of the text at `p`, which `owner` keeps in memory"
+skia_bounds(raw, p, bytes, encoding, owner) = begin
+  bounds = Ref(Skia.sk_rect_t(0f0, 0f0, 0f0, 0f0))
+  GC.@preserve owner bounds Skia.sk_font_measure_text(raw, p, UInt64(bytes), encoding, bounds, C_NULL)
+  bounds[]
 end
 
 move_to(path, pt) = Skia.sk_path_move_to(path, flt(pt[1]), flt(pt[2]))
@@ -957,6 +1082,6 @@ end
 
 rounded_rectangle(canvas, origin, size, radius; kwargs...) = rounded_rectangle(canvas, origin[1], origin[2], size[1], size[2], radius; kwargs...)
 
-export arc, drawing, path, rectangle, line, line_to, move_to, rounded_rectangle, text, measure_text, measure_width, text_bounds, font_metrics, drop_buffer!, invalidate_surface!,
+export arc, drawing, path, rectangle, line, line_to, move_to, rounded_rectangle, text, measure_text, measure_width, text_bounds, text_offsets, make_textblob, font_metrics, drop_buffer!, invalidate_surface!,
        with_fill_paint, with_stroke_paint, current_gpu_ctx, gpu_cache_limit, set_gpu_cache_limit!, gpu_cache_usage, purge_gpu_cache!, deferred_gpu_cleanup!,
        metal_available, metal_device, metal_queue, metal_window_context, metal_offscreen_context, wrap_metal_texture, with_metal_surface, metal_offscreen_read!

@@ -1,0 +1,589 @@
+diff -ruN a/gn/core.gni b/gn/core.gni
+--- a/gn/core.gni	2026-12-30 08:09:16
++++ b/gn/core.gni	2026-12-30 08:09:16
+@@ -145,6 +145,7 @@
+ #  //src/text:text_hdrs
+ #  //src/text:text_srcs
+ skia_core_sources = [
++  "$_src/sk_capi.cpp",
+   "$_include/private/SingleOwner.h",
+   "$_include/private/SkAPI.h",
+   "$_include/private/SkASAN.h",
+diff -ruN a/include/sk_capi.h b/include/sk_capi.h
+--- a/include/sk_capi.h	2026-12-30 08:09:16
++++ b/include/sk_capi.h	2026-12-30 08:09:16
+@@ -381,8 +381,10 @@
+ 		// The following color types are read-only
+ 		SK_COLOR_TYPE_R8G8_UNORM,		  // pixel with a uint8_t for red and green
+ 		SK_COLOR_TYPE_A16_FLOAT,		  // pixel with a half float for alpha
++		SK_COLOR_TYPE_R16_FLOAT,		  // pixel with a half float for red
+ 		SK_COLOR_TYPE_R16G16_FLOAT,		  // pixel with a half float for red and green
+ 		SK_COLOR_TYPE_A16_UNORM,		  // pixel with a little endian uint16_t for alpha
++		SK_COLOR_TYPE_R16_UNORM,		  // pixel with a little endian uint16_t for red
+ 		SK_COLOR_TYPE_R16G16_UNORM,		  // pixel with a little endian uint16_t for red and green
+ 		SK_COLOR_TYPE_R16G16B16A16_UNORM, // pixel with a little endian uint16_t for red, green, blue and alpha
+ 
+diff -ruN a/src/sk_capi.cpp b/src/sk_capi.cpp
+--- a/src/sk_capi.cpp	2026-12-30 08:09:16
++++ b/src/sk_capi.cpp	2026-12-30 08:09:16
+@@ -1,5 +1,8 @@
+-#include "sk_capi.h"
++#include "include/sk_capi.h"
+ 
++#include <mutex>
++#include <vector>
++
+ #include "include/codec/SkBmpDecoder.h"
+ #include "include/codec/SkGifDecoder.h"
+ #include "include/codec/SkIcoDecoder.h"
+@@ -15,6 +18,7 @@
+ #include "include/core/SkFontMetrics.h"
+ #include "include/core/SkFontMgr.h"
+ #include "include/core/SkMaskFilter.h"
++#include "include/core/SkPathBuilder.h"
+ #include "include/core/SkPathUtils.h"
+ #include "include/core/SkPoint3.h"
+ #include "include/core/SkStream.h"
+@@ -27,7 +31,7 @@
+ #include "include/effects/SkCornerPathEffect.h"
+ #include "include/effects/SkDashPathEffect.h"
+ #include "include/effects/SkDiscretePathEffect.h"
+-#include "include/effects/SkGradientShader.h"
++#include "include/effects/SkGradient.h"
+ #include "include/effects/SkHighContrastFilter.h"
+ #include "include/effects/SkImageFilters.h"
+ #include "include/effects/SkLumaColorFilter.h"
+@@ -48,6 +52,7 @@
+ #include "include/gpu/ganesh/GrDirectContext.h"
+ #include "include/pathops/SkPathOps.h"
+ #include "include/utils/SkParsePath.h"
++#include "src/core/SkPathPriv.h"
+ #include "src/pdf/SkPDFDocumentPriv.h"
+ 
+ #include "include/svg/SkSVGCanvas.h"
+@@ -239,8 +244,8 @@
+ static_assert((int)SkPath::AddPathMode::kExtend_AddPathMode == (int)SK_PATH_ADD_MODE_EXTEND, ASSERT_ENUM_MSG(SkPath::AddPathMode, sk_path_add_mode_t));
+ 
+ // sk_path_arc_size_t
+-static_assert((int)SkPath::ArcSize::kSmall_ArcSize == (int)SK_PATH_ARC_SIZE_SMALL, ASSERT_ENUM_MSG(SkPath::ArcSize, sk_path_arc_size_t));
+-static_assert((int)SkPath::ArcSize::kLarge_ArcSize == (int)SK_PATH_ARC_SIZE_LARGE, ASSERT_ENUM_MSG(SkPath::ArcSize, sk_path_arc_size_t));
++static_assert((int)SkPathBuilder::ArcSize::kSmall_ArcSize == (int)SK_PATH_ARC_SIZE_SMALL, ASSERT_ENUM_MSG(SkPathBuilder::ArcSize, sk_path_arc_size_t));
++static_assert((int)SkPathBuilder::ArcSize::kLarge_ArcSize == (int)SK_PATH_ARC_SIZE_LARGE, ASSERT_ENUM_MSG(SkPathBuilder::ArcSize, sk_path_arc_size_t));
+ 
+ // sk_path_direction_t
+ static_assert((int)SkPathDirection::kCW == (int)SK_PATH_DIRECTION_CW, ASSERT_ENUM_MSG(SkPathDirection, sk_path_direction_t));
+@@ -328,6 +333,51 @@
+ static_assert(sizeof(sk_sampling_options_t) == sizeof(SkSamplingOptions), ASSERT_STRUCT_MSG(SkSamplingOptions, sk_sampling_options_t));
+ static_assert(sizeof(sk_text_blob_builder_run_buffer_t) == sizeof(SkTextBlobBuilder::RunBuffer), ASSERT_STRUCT_MSG(SkTextBlobBuilder::RunBuffer, sk_text_blob_builder_run_buffer_t));
+ 
++// ===== Paths =====
++
++// An SkPath can't be changed once it's made, and this API's paths can. So a path here is the builder
++// that changes it, and the SkPath that was last made from that. The SkPath is kept until the next
++// change: Skia knows it when it's drawn again, and can use what it worked out about it.
++struct Path
++{
++	SkPathBuilder &edit()
++	{
++		stale = true;
++		return builder;
++	}
++	const SkPath &get() const
++	{
++		std::lock_guard<std::mutex> guard(lock);   // two threads can read one path
++		if (stale)
++		{
++			path = builder.snapshot();
++			stale = false;
++		}
++		return path;
++	}
++	bool set(std::optional<SkPath> made)
++	{
++		if (!made)
++		{
++			return false;
++		}
++		builder = *made;
++		path = *std::move(made);
++		stale = false;
++		return true;
++	}
++
++private:
++	SkPathBuilder builder;
++	mutable SkPath path;
++	mutable bool stale = false;
++	mutable std::mutex lock;
++};
++
++static inline SkPathBuilder &Edit(sk_path_t *path) { return reinterpret_cast<Path *>(path)->edit(); }
++static inline const SkPath &AsPath(const sk_path_t *path) { return reinterpret_cast<const Path *>(path)->get(); }
++static inline bool SetPath(sk_path_t *path, std::optional<SkPath> made) { return reinterpret_cast<Path *>(path)->set(std::move(made)); }
++
+ static inline SkMatrix AsMatrix(const sk_matrix_t *matrix)
+ {
+ 	return SkMatrix::MakeAll(matrix->scaleX, matrix->skewX, matrix->transX, matrix->skewY, matrix->scaleY, matrix->transY, matrix->persp0, matrix->persp1, matrix->persp2);
+@@ -435,7 +485,7 @@
+ 
+ void sk_canvas_clip_path_with_operation(sk_canvas_t *canvas, const sk_path_t *cpath, sk_clip_op_t op, bool doAA)
+ {
+-	reinterpret_cast<SkCanvas *>(canvas)->clipPath(*reinterpret_cast<const SkPath *>(cpath), (SkClipOp)op, doAA);
++	reinterpret_cast<SkCanvas *>(canvas)->clipPath(AsPath(cpath), (SkClipOp)op, doAA);
+ }
+ 
+ void sk_canvas_clip_rect_with_operation(sk_canvas_t *canvas, const sk_rect_t *crect, sk_clip_op_t op, bool doAA)
+@@ -497,7 +547,7 @@
+ 
+ void sk_canvas_draw_path(sk_canvas_t *canvas, const sk_path_t *cpath, const sk_paint_t *cpaint)
+ {
+-	reinterpret_cast<SkCanvas *>(canvas)->drawPath(*reinterpret_cast<const SkPath *>(cpath), *reinterpret_cast<const SkPaint *>(cpaint));
++	reinterpret_cast<SkCanvas *>(canvas)->drawPath(AsPath(cpath), *reinterpret_cast<const SkPaint *>(cpaint));
+ }
+ 
+ void sk_canvas_draw_point(sk_canvas_t *canvas, float x, float y, const sk_paint_t *cpaint)
+@@ -507,7 +557,7 @@
+ 
+ void sk_canvas_draw_points(sk_canvas_t *canvas, sk_point_mode_t pointMode, size_t count, const sk_point_t points[], const sk_paint_t *cpaint)
+ {
+-	reinterpret_cast<SkCanvas *>(canvas)->drawPoints((SkCanvas::PointMode)pointMode, count, reinterpret_cast<const SkPoint *>(points), *reinterpret_cast<const SkPaint *>(cpaint));
++	reinterpret_cast<SkCanvas *>(canvas)->drawPoints((SkCanvas::PointMode)pointMode, SkSpan<const SkPoint>(reinterpret_cast<const SkPoint *>(points), count), *reinterpret_cast<const SkPaint *>(cpaint));
+ }
+ 
+ void sk_canvas_draw_rect(sk_canvas_t *canvas, const sk_rect_t *crect, const sk_paint_t *cpaint)
+@@ -563,7 +613,7 @@
+ 
+ bool sk_canvas_quick_reject_path(sk_canvas_t *canvas, const sk_path_t *path)
+ {
+-	return reinterpret_cast<SkCanvas *>(canvas)->quickReject(*reinterpret_cast<const SkPath *>(path));
++	return reinterpret_cast<SkCanvas *>(canvas)->quickReject(AsPath(path));
+ }
+ 
+ bool sk_canvas_quick_reject_rect(sk_canvas_t *canvas, const sk_rect_t *rect)
+@@ -727,7 +777,7 @@
+ 
+ void sk_font_get_xpos(const sk_font_t *font, const uint16_t glyphs[], int count, float xpos[], float origin)
+ {
+-	reinterpret_cast<const SkFont *>(font)->getXPos(glyphs, count, xpos, origin);
++	reinterpret_cast<const SkFont *>(font)->getXPos(SkSpan<const SkGlyphID>(glyphs, count), SkSpan<SkScalar>(xpos, count), origin);
+ }
+ 
+ float sk_font_measure_text(const sk_font_t *font, const void *text, size_t byteLength, sk_text_encoding_t encoding, sk_rect_t *bounds, const sk_paint_t *paint)
+@@ -767,7 +817,7 @@
+ 
+ int sk_font_text_to_glyphs(const sk_font_t *font, const void *text, size_t byteLength, sk_text_encoding_t encoding, uint16_t glyphs[], int maxGlyphCount)
+ {
+-	return reinterpret_cast<const SkFont *>(font)->textToGlyphs(text, byteLength, (SkTextEncoding)encoding, glyphs, maxGlyphCount);
++	return (int)reinterpret_cast<const SkFont *>(font)->textToGlyphs(text, byteLength, (SkTextEncoding)encoding, SkSpan<SkGlyphID>(glyphs, maxGlyphCount));
+ }
+ 
+ uint16_t sk_font_unichar_to_glyph(const sk_font_t *font, int32_t unichar)
+@@ -777,12 +827,12 @@
+ 
+ void sk_font_unichars_to_glyphs(const sk_font_t *font, const int32_t *unichars, int count, uint16_t *glyphs)
+ {
+-	return reinterpret_cast<const SkFont *>(font)->unicharsToGlyphs(unichars, count, glyphs);
++	reinterpret_cast<const SkFont *>(font)->unicharsToGlyphs(SkSpan<const SkUnichar>(unichars, count), SkSpan<SkGlyphID>(glyphs, count));
+ }
+ 
+ void sk_font_glyph_widths(const sk_font_t *font, const uint16_t *glyphs, int count, float *widths)
+ {
+-	return reinterpret_cast<const SkFont *>(font)->getWidths(glyphs, count, widths);
++	reinterpret_cast<const SkFont *>(font)->getWidths(SkSpan<const SkGlyphID>(glyphs, count), SkSpan<SkScalar>(widths, count));
+ }
+ 
+ // ===== Functions from include/core/SkFontMgr.h =====
+@@ -1138,7 +1188,10 @@
+ 
+ bool sk_paint_get_fill_path(const sk_paint_t *cpaint, const sk_path_t *src, sk_path_t *dst, const sk_rect_t *cullRect, float resScale)
+ {
+-	return skpathutils::FillPathWithPaint(*reinterpret_cast<const SkPath *>(src), *reinterpret_cast<const SkPaint *>(cpaint), reinterpret_cast<SkPath *>(dst), reinterpret_cast<const SkRect *>(cullRect), resScale);
++	SkPathBuilder filled;
++	bool fills = skpathutils::FillPathWithPaint(AsPath(src), *reinterpret_cast<const SkPaint *>(cpaint), &filled, reinterpret_cast<const SkRect *>(cullRect), SkMatrix::Scale(resScale, resScale));
++	SetPath(dst, filled.detach());
++	return fills;
+ }
+ 
+ sk_image_filter_t *sk_paint_get_imagefilter(sk_paint_t *cpaint)
+@@ -1279,215 +1332,228 @@
+ // ===== Functions from include/core/SkPath.h =====
+ void sk_path_add_circle(sk_path_t *cpath, float x, float y, float radius, sk_path_direction_t dir)
+ {
+-	reinterpret_cast<SkPath *>(cpath)->addCircle(x, y, radius, (SkPathDirection)dir);
++	Edit(cpath).addCircle(x, y, radius, (SkPathDirection)dir);
+ }
+ 
+ void sk_path_add_oval(sk_path_t *cpath, const sk_rect_t *crect, sk_path_direction_t cdir)
+ {
+-	reinterpret_cast<SkPath *>(cpath)->addOval(*reinterpret_cast<const SkRect *>(crect), (SkPathDirection)cdir);
++	Edit(cpath).addOval(*reinterpret_cast<const SkRect *>(crect), (SkPathDirection)cdir);
+ }
+ 
+ void sk_path_add_path(sk_path_t *cpath, sk_path_t *other, sk_path_add_mode_t add_mode)
+ {
+-	reinterpret_cast<SkPath *>(cpath)->addPath(reinterpret_cast<SkPath &>(*other), (SkPath::AddPathMode)add_mode);
++	Edit(cpath).addPath(SkPath(AsPath(other)), (SkPath::AddPathMode)add_mode);
+ }
+ 
+ void sk_path_add_path_matrix(sk_path_t *cpath, sk_path_t *other, sk_matrix_t *matrix, sk_path_add_mode_t add_mode)
+ {
+-	reinterpret_cast<SkPath *>(cpath)->addPath(reinterpret_cast<SkPath &>(*other), AsMatrix(matrix), (SkPath::AddPathMode)add_mode);
++	Edit(cpath).addPath(SkPath(AsPath(other)), AsMatrix(matrix), (SkPath::AddPathMode)add_mode);
+ }
+ 
+ void sk_path_add_path_offset(sk_path_t *cpath, sk_path_t *other, float dx, float dy, sk_path_add_mode_t add_mode)
+ {
+-	reinterpret_cast<SkPath *>(cpath)->addPath(reinterpret_cast<SkPath &>(*other), dx, dy, (SkPath::AddPathMode)add_mode);
++	Edit(cpath).addPath(SkPath(AsPath(other)), dx, dy, (SkPath::AddPathMode)add_mode);
+ }
+ 
+ void sk_path_add_path_reverse(sk_path_t *cpath, sk_path_t *other)
+ {
+-	reinterpret_cast<SkPath *>(cpath)->reverseAddPath(reinterpret_cast<SkPath &>(*other));
++	SkPath from = AsPath(other);
++	SkPathPriv::ReverseAddPath(&Edit(cpath), from);
+ }
+ 
+ void sk_path_add_poly(sk_path_t *cpath, const sk_point_t *points, int count, bool close)
+ {
+-	reinterpret_cast<SkPath *>(cpath)->addPoly(reinterpret_cast<const SkPoint *>(points), count, close);
++	Edit(cpath).addPolygon(SkSpan<const SkPoint>(reinterpret_cast<const SkPoint *>(points), count), close);
+ }
+ 
+ void sk_path_add_rect(sk_path_t *cpath, const sk_rect_t *crect, sk_path_direction_t cdir)
+ {
+-	reinterpret_cast<SkPath *>(cpath)->addRect(*reinterpret_cast<const SkRect *>(crect), (SkPathDirection)cdir);
++	Edit(cpath).addRect(*reinterpret_cast<const SkRect *>(crect), (SkPathDirection)cdir);
+ }
+ 
+ void sk_path_add_rounded_rect(sk_path_t *cpath, const sk_rect_t *crect, float rx, float ry, sk_path_direction_t cdir)
+ {
+-	reinterpret_cast<SkPath *>(cpath)->addRoundRect(*reinterpret_cast<const SkRect *>(crect), rx, ry, (SkPathDirection)cdir);
++	Edit(cpath).addRRect(SkRRect::MakeRectXY(*reinterpret_cast<const SkRect *>(crect), rx, ry), (SkPathDirection)cdir);
+ }
+ 
+ void sk_path_arc_to(sk_path_t *cpath, float rx, float ry, float xAxisRotate, sk_path_arc_size_t largeArc, sk_path_direction_t sweep, float x, float y)
+ {
+-	reinterpret_cast<SkPath *>(cpath)->arcTo(rx, ry, xAxisRotate, (SkPath::ArcSize)largeArc, (SkPathDirection)sweep, x, y);
++	Edit(cpath).arcTo(SkPoint{rx, ry}, xAxisRotate, (SkPathBuilder::ArcSize)largeArc, (SkPathDirection)sweep, SkPoint{x, y});
+ }
+ 
+ void sk_path_arc_to_with_oval(sk_path_t *cpath, const sk_rect_t *oval, float startAngle, float sweepAngle, bool forceMoveTo)
+ {
+-	reinterpret_cast<SkPath *>(cpath)->arcTo(*reinterpret_cast<const SkRect *>(oval), startAngle, sweepAngle, forceMoveTo);
++	Edit(cpath).arcTo(*reinterpret_cast<const SkRect *>(oval), startAngle, sweepAngle, forceMoveTo);
+ }
+ 
+ void sk_path_arc_to_with_points(sk_path_t *cpath, float x1, float y1, float x2, float y2, float radius)
+ {
+-	reinterpret_cast<SkPath *>(cpath)->arcTo(x1, y1, x2, y2, radius);
++	Edit(cpath).arcTo(SkPoint{x1, y1}, SkPoint{x2, y2}, radius);
+ }
+ 
+ sk_path_t *sk_path_clone(const sk_path_t *cpath)
+ {
+-	return reinterpret_cast<sk_path_t *>(new SkPath(*reinterpret_cast<const SkPath *>(cpath)));
++	Path *copy = new Path();
++	copy->set(AsPath(cpath));
++	return reinterpret_cast<sk_path_t *>(copy);
+ }
+ 
+ void sk_path_close(sk_path_t *cpath)
+ {
+-	reinterpret_cast<SkPath *>(cpath)->close();
++	Edit(cpath).close();
+ }
+ 
+ void sk_path_compute_tight_bounds(const sk_path_t *cpath, sk_rect_t *crect)
+ {
+-	SkRect r = reinterpret_cast<const SkPath *>(cpath)->computeTightBounds();
++	SkRect r = AsPath(cpath).computeTightBounds();
+ 	*crect = reinterpret_cast<sk_rect_t &>(r);
+ }
+ 
+ void sk_path_conic_to(sk_path_t *cpath, float x0, float y0, float x1, float y1, float w)
+ {
+-	reinterpret_cast<SkPath *>(cpath)->conicTo(x0, y0, x1, y1, w);
++	Edit(cpath).conicTo(x0, y0, x1, y1, w);
+ }
+ 
+ bool sk_path_contains(const sk_path_t *cpath, float x, float y)
+ {
+-	return reinterpret_cast<const SkPath *>(cpath)->contains(x, y);
++	return AsPath(cpath).contains(x, y);
+ }
+ 
+ int sk_path_count_points(const sk_path_t *cpath)
+ {
+-	return reinterpret_cast<const SkPath *>(cpath)->countPoints();
++	return AsPath(cpath).countPoints();
+ }
+ 
+ void sk_path_cubic_to(sk_path_t *cpath, float x0, float y0, float x1, float y1, float x2, float y2)
+ {
+-	reinterpret_cast<SkPath *>(cpath)->cubicTo(x0, y0, x1, y1, x2, y2);
++	Edit(cpath).cubicTo(x0, y0, x1, y1, x2, y2);
+ }
+ 
+ void sk_path_delete(sk_path_t *cpath)
+ {
+-	delete reinterpret_cast<SkPath *>(cpath);
++	delete reinterpret_cast<Path *>(cpath);
+ }
+ 
+ void sk_path_get_bounds(const sk_path_t *cpath, sk_rect_t *crect)
+ {
+-	SkRect r = reinterpret_cast<const SkPath *>(cpath)->getBounds();
++	SkRect r = AsPath(cpath).getBounds();
+ 	*crect = reinterpret_cast<sk_rect_t &>(r);
+ }
+ 
+ int sk_path_get_points(const sk_path_t *cpath, sk_point_t *points, int max)
+ {
+-	return reinterpret_cast<const SkPath *>(cpath)->getPoints(reinterpret_cast<SkPoint *>(points), max);
++	SkSpan<const SkPoint> all = AsPath(cpath).points();
++	for (int i = 0; points && i < std::min(max, (int)all.size()); i++)
++	{
++		points[i] = reinterpret_cast<const sk_point_t &>(all[i]);
++	}
++	return (int)all.size();
+ }
+ 
+ sk_path_fill_type_t sk_path_get_filltype(sk_path_t *cpath)
+ {
+-	return (sk_path_fill_type_t) reinterpret_cast<SkPath *>(cpath)->getFillType();
++	return (sk_path_fill_type_t)AsPath(cpath).getFillType();
+ }
+ 
+ bool sk_path_get_last_point(const sk_path_t *cpath, sk_point_t *point)
+ {
+-	return reinterpret_cast<const SkPath *>(cpath)->getLastPt(reinterpret_cast<SkPoint *>(point));
++	std::optional<SkPoint> last = AsPath(cpath).getLastPt();
++	if (point)
++	{
++		*reinterpret_cast<SkPoint *>(point) = last.value_or(SkPoint{0, 0});
++	}
++	return last.has_value();
+ }
+ 
+ bool sk_path_is_empty(const sk_path_t *cpath)
+ {
+-	return reinterpret_cast<const SkPath *>(cpath)->isEmpty();
++	return AsPath(cpath).isEmpty();
+ }
+ 
+ void sk_path_line_to(sk_path_t *cpath, float x, float y)
+ {
+-	reinterpret_cast<SkPath *>(cpath)->lineTo(x, y);
++	Edit(cpath).lineTo(x, y);
+ }
+ 
+ void sk_path_move_to(sk_path_t *cpath, float x, float y)
+ {
+-	reinterpret_cast<SkPath *>(cpath)->moveTo(x, y);
++	Edit(cpath).moveTo(x, y);
+ }
+ 
+ sk_path_t *sk_path_new(void)
+ {
+-	return reinterpret_cast<sk_path_t *>(new SkPath());
++	return reinterpret_cast<sk_path_t *>(new Path());
+ }
+ 
+ bool sk_path_parse_svg_string(sk_path_t *cpath, const char *str)
+ {
+-	return SkParsePath::FromSVGString(str, reinterpret_cast<SkPath *>(cpath));
++	return SetPath(cpath, SkParsePath::FromSVGString(str));
+ }
+ 
+ void sk_path_quad_to(sk_path_t *cpath, float x0, float y0, float x1, float y1)
+ {
+-	reinterpret_cast<SkPath *>(cpath)->quadTo(x0, y0, x1, y1);
++	Edit(cpath).quadTo(x0, y0, x1, y1);
+ }
+ 
+ void sk_path_rarc_to(sk_path_t *cpath, float rx, float ry, float xAxisRotate, sk_path_arc_size_t largeArc, sk_path_direction_t sweep, float x, float y)
+ {
+-	reinterpret_cast<SkPath *>(cpath)->rArcTo(rx, ry, xAxisRotate, (SkPath::ArcSize)largeArc, (SkPathDirection)sweep, x, y);
++	Edit(cpath).rArcTo(SkPoint{rx, ry}, xAxisRotate, (SkPathBuilder::ArcSize)largeArc, (SkPathDirection)sweep, SkVector{x, y});
+ }
+ 
+ void sk_path_rconic_to(sk_path_t *cpath, float dx0, float dy0, float dx1, float dy1, float w)
+ {
+-	reinterpret_cast<SkPath *>(cpath)->rConicTo(dx0, dy0, dx1, dy1, w);
++	Edit(cpath).rConicTo(dx0, dy0, dx1, dy1, w);
+ }
+ 
+ void sk_path_rcubic_to(sk_path_t *cpath, float dx0, float dy0, float dx1, float dy1, float dx2, float dy2)
+ {
+-	reinterpret_cast<SkPath *>(cpath)->rCubicTo(dx0, dy0, dx1, dy1, dx2, dy2);
++	Edit(cpath).rCubicTo(dx0, dy0, dx1, dy1, dx2, dy2);
+ }
+ 
+ void sk_path_reset(sk_path_t *cpath)
+ {
+-	reinterpret_cast<SkPath *>(cpath)->reset();
++	Edit(cpath).reset();
+ }
+ 
+ void sk_path_rewind(sk_path_t *cpath)
+ {
+-	reinterpret_cast<SkPath *>(cpath)->rewind();
++	Edit(cpath).reset();
+ }
+ 
+ void sk_path_rline_to(sk_path_t *cpath, float dx, float dy)
+ {
+-	reinterpret_cast<SkPath *>(cpath)->rLineTo(dx, dy);
++	Edit(cpath).rLineTo(dx, dy);
+ }
+ 
+ void sk_path_rmove_to(sk_path_t *cpath, float dx, float dy)
+ {
+-	reinterpret_cast<SkPath *>(cpath)->rMoveTo(dx, dy);
++	Edit(cpath).rMoveTo(dx, dy);
+ }
+ 
+ void sk_path_set_filltype(sk_path_t *cpath, sk_path_fill_type_t cfilltype)
+ {
+-	reinterpret_cast<SkPath *>(cpath)->setFillType((SkPathFillType)cfilltype);
++	Edit(cpath).setFillType((SkPathFillType)cfilltype);
+ }
+ 
+ sk_string_t *sk_path_to_svg_string(const sk_path_t *cpath, bool absolute)
+ {
+-	return reinterpret_cast<sk_string_t *>(new SkString(SkParsePath::ToSVGString(*reinterpret_cast<const SkPath *>(cpath), absolute ? SkParsePath::PathEncoding::Absolute : SkParsePath::PathEncoding::Relative)));
++	return reinterpret_cast<sk_string_t *>(new SkString(SkParsePath::ToSVGString(AsPath(cpath), absolute ? SkParsePath::PathEncoding::Absolute : SkParsePath::PathEncoding::Relative)));
+ }
+ 
+ void sk_path_transform(sk_path_t *cpath, const sk_matrix_t *cmatrix)
+ {
+-	reinterpret_cast<SkPath *>(cpath)->transform(AsMatrix(cmatrix));
++	SetPath(cpath, SkPath(AsPath(cpath)).makeTransform(AsMatrix(cmatrix)));
+ }
+ 
+ void sk_path_transform_to_dest(const sk_path_t *cpath, const sk_matrix_t *cmatrix, sk_path_t *destination)
+ {
+-	reinterpret_cast<const SkPath *>(cpath)->transform(AsMatrix(cmatrix), reinterpret_cast<SkPath *>(destination));
++	SetPath(destination, SkPath(AsPath(cpath)).makeTransform(AsMatrix(cmatrix)));
+ }
+ 
+ // ===== Functions from include/core/SkPathEffect.h =====
+ sk_path_effect_t *sk_path_effect_create_1d_path(const sk_path_t *path, float advance, float phase, sk_path_effect_1d_style_t style)
+ {
+-	return reinterpret_cast<sk_path_effect_t *>(SkPath1DPathEffect::Make(*reinterpret_cast<const SkPath *>(path), advance, phase, (SkPath1DPathEffect::Style)style).release());
++	return reinterpret_cast<sk_path_effect_t *>(SkPath1DPathEffect::Make(AsPath(path), advance, phase, (SkPath1DPathEffect::Style)style).release());
+ }
+ 
+ sk_path_effect_t *sk_path_effect_create_2d_line(float width, const sk_matrix_t *cmatrix)
+@@ -1497,7 +1563,7 @@
+ 
+ sk_path_effect_t *sk_path_effect_create_2d_path(const sk_matrix_t *cmatrix, const sk_path_t *path)
+ {
+-	return reinterpret_cast<sk_path_effect_t *>(SkPath2DPathEffect::Make(AsMatrix(cmatrix), *reinterpret_cast<const SkPath *>(path)).release());
++	return reinterpret_cast<sk_path_effect_t *>(SkPath2DPathEffect::Make(AsMatrix(cmatrix), AsPath(path)).release());
+ }
+ 
+ sk_path_effect_t *sk_path_effect_create_compose(sk_path_effect_t *outer, sk_path_effect_t *inner)
+@@ -1512,7 +1578,7 @@
+ 
+ sk_path_effect_t *sk_path_effect_create_dash(const float intervals[], int count, float phase)
+ {
+-	return reinterpret_cast<sk_path_effect_t *>(SkDashPathEffect::Make(intervals, count, phase).release());
++	return reinterpret_cast<sk_path_effect_t *>(SkDashPathEffect::Make(SkSpan<const SkScalar>(intervals, count), phase).release());
+ }
+ 
+ sk_path_effect_t *sk_path_effect_create_discrete(float segLength, float deviation, uint32_t seedAssist)
+@@ -1538,17 +1604,17 @@
+ // ===== Functions from include/pathops/SkPathOps.h =====
+ bool sk_path_op(const sk_path_t *path, const sk_path_t *other, sk_path_op_t op, sk_path_t *result)
+ {
+-	return Op(*reinterpret_cast<const SkPath *>(path), *reinterpret_cast<const SkPath *>(other), (SkPathOp)op, reinterpret_cast<SkPath *>(result));
++	return SetPath(result, Op(AsPath(path), AsPath(other), (SkPathOp)op));
+ }
+ 
+ bool sk_path_simplify(const sk_path_t *path, sk_path_t *result)
+ {
+-	return Simplify(*reinterpret_cast<const SkPath *>(path), reinterpret_cast<SkPath *>(result));
++	return SetPath(result, Simplify(AsPath(path)));
+ }
+ 
+ void sk_opbuilder_add(sk_op_builder_t *builder, const sk_path_t *path, sk_path_op_t op)
+ {
+-	reinterpret_cast<SkOpBuilder *>(builder)->add(*reinterpret_cast<const SkPath *>(path), (SkPathOp)op);
++	reinterpret_cast<SkOpBuilder *>(builder)->add(AsPath(path), (SkPathOp)op);
+ }
+ 
+ void sk_opbuilder_destroy(sk_op_builder_t *builder)
+@@ -1563,7 +1629,7 @@
+ 
+ bool sk_opbuilder_resolve(sk_op_builder_t *builder, sk_path_t *result)
+ {
+-	return reinterpret_cast<SkOpBuilder *>(builder)->resolve(reinterpret_cast<SkPath *>(result));
++	return SetPath(result, reinterpret_cast<SkOpBuilder *>(builder)->resolve());
+ }
+ 
+ // ===== Functions from include/core/SkShader.h =====
+@@ -1577,6 +1643,26 @@
+ 	return reinterpret_cast<sk_shader_t *>(SkShaders::Color(color).release());
+ }
+ 
++// ===== Gradients =====
++
++// A gradient's colours, in the form that SkGradient reads them. It only points at them, so they
++// have to last until the shader is made.
++struct GradientColors
++{
++	std::vector<SkColor4f> colors;
++	SkGradient gradient;
++	GradientColors(const sk_color_t c[], const float pos[], int count, sk_tile_mode_t mode)
++	{
++		colors.reserve(count);
++		for (int i = 0; i < count; i++)
++		{
++			colors.push_back(SkColor4f::FromColor(c[i]));
++		}
++		SkSpan<const float> at = pos ? SkSpan<const float>(pos, count) : SkSpan<const float>();
++		gradient = SkGradient(SkGradient::Colors(colors, at, (SkTileMode)mode), SkGradient::Interpolation());
++	}
++};
++
+ sk_shader_t *sk_shader_new_linear_gradient(const sk_point_t points[2], const sk_color_t colors[], const float colorPos[], int colorCount, sk_tile_mode_t tileMode, const sk_matrix_t *localMatrix)
+ {
+ 	SkMatrix m;
+@@ -1584,7 +1670,7 @@
+ 	{
+ 		m = AsMatrix(localMatrix);
+ 	}
+-	return reinterpret_cast<sk_shader_t *>(SkGradientShader::MakeLinear(reinterpret_cast<const SkPoint *>(points), colors, colorPos, colorCount, (SkTileMode)tileMode, 0, localMatrix ? &m : nullptr).release());
++	return reinterpret_cast<sk_shader_t *>(SkShaders::LinearGradient(reinterpret_cast<const SkPoint *>(points), GradientColors(colors, colorPos, colorCount, tileMode).gradient, localMatrix ? &m : nullptr).release());
+ }
+ 
+ sk_shader_t *sk_shader_new_perlin_noise_fractal_noise(float baseFrequencyX, float baseFrequencyY, int numOctaves, float seed, const sk_isize_t *tileSize)
+@@ -1604,7 +1690,7 @@
+ 	{
+ 		m = AsMatrix(localMatrix);
+ 	}
+-	return reinterpret_cast<sk_shader_t *>(SkGradientShader::MakeRadial(*reinterpret_cast<const SkPoint *>(center), (SkScalar)radius, colors, colorPos, colorCount, (SkTileMode)tileMode, 0, localMatrix ? &m : nullptr).release());
++	return reinterpret_cast<sk_shader_t *>(SkShaders::RadialGradient(*reinterpret_cast<const SkPoint *>(center), radius, GradientColors(colors, colorPos, colorCount, tileMode).gradient, localMatrix ? &m : nullptr).release());
+ }
+ 
+ sk_shader_t *sk_shader_new_sweep_gradient(const sk_point_t *center, const sk_color_t colors[], const float colorPos[], int colorCount, sk_tile_mode_t tileMode, float startAngle, float endAngle, const sk_matrix_t *localMatrix)
+@@ -1614,7 +1700,7 @@
+ 	{
+ 		m = AsMatrix(localMatrix);
+ 	}
+-	return reinterpret_cast<sk_shader_t *>(SkGradientShader::MakeSweep(center->x, center->y, colors, colorPos, colorCount, (SkTileMode)tileMode, startAngle, endAngle, 0, localMatrix ? &m : nullptr).release());
++	return reinterpret_cast<sk_shader_t *>(SkShaders::SweepGradient(*reinterpret_cast<const SkPoint *>(center), startAngle, endAngle, GradientColors(colors, colorPos, colorCount, tileMode).gradient, localMatrix ? &m : nullptr).release());
+ }
+ 
+ sk_shader_t *sk_shader_new_two_point_conical_gradient(const sk_point_t *start, float startRadius, const sk_point_t *end, float endRadius, const sk_color_t colors[], const float colorPos[], int colorCount, sk_tile_mode_t tileMode, const sk_matrix_t *localMatrix)
+@@ -1624,7 +1710,7 @@
+ 	{
+ 		m = AsMatrix(localMatrix);
+ 	}
+-	return reinterpret_cast<sk_shader_t *>(SkGradientShader::MakeTwoPointConical(*reinterpret_cast<const SkPoint *>(start), startRadius, *reinterpret_cast<const SkPoint *>(end), endRadius, colors, colorPos, colorCount, (SkTileMode)tileMode, 0, localMatrix ? &m : nullptr).release());
++	return reinterpret_cast<sk_shader_t *>(SkShaders::TwoPointConicalGradient(*reinterpret_cast<const SkPoint *>(start), startRadius, *reinterpret_cast<const SkPoint *>(end), endRadius, GradientColors(colors, colorPos, colorCount, tileMode).gradient, localMatrix ? &m : nullptr).release());
+ }
+ 
+ void sk_shader_unref(sk_shader_t *shader)

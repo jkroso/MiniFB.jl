@@ -96,9 +96,19 @@ __init__() = begin
   nothing
 end
 
+"The folder of the Skia that `build_skia.jl` built, with its headers in it, or nothing for the Skia that comes with the package"
+own_skia(lib=Skia.libskia) = begin
+  home = dirname(dirname(lib))
+  isfile(joinpath(home, "include", "core", "SkMilestone.h")) ? home : nothing
+end
+
+# Which Skia the project uses. It's kept from when this file was compiled, because a built app has only the
+# library's name in `Skia.libskia`. Julia compiles the file again when the project changes to another Skia.
+const OWN_SKIA = own_skia()
+
 "A name for the native code in `dir`, which changes when the code or its version of Skia does"
 source_id(dir=@__DIR__) =
-  bytes2hex(sha256(join([string(SKIA_VERSION); (read(joinpath(dir, file), String) for file in SOURCES)...], '\0')))[1:16]
+  bytes2hex(sha256(join([OWN_SKIA === nothing ? string(SKIA_VERSION) : basename(OWN_SKIA); (read(joinpath(dir, file), String) for file in SOURCES)...], '\0')))[1:16]
 
 "False in a built app that runs on another Mac, where there's no source code to build the library from"
 has_sources(dir=@__DIR__) = all(file -> isfile(joinpath(dir, file)), SOURCES)
@@ -121,7 +131,7 @@ folder, so it uses the same library as when there's no image.
 function library(; bundled=Base.in_sysimage(Base.PkgId(Skia)) ? normpath(Sys.BINDIR, "../MacOS", LIBRARY) : nothing)
   Sys.isapple() || return nothing
   bundled !== nothing && (isfile(bundled) || !has_sources()) && return bundled
-  Base.pkgversion(Skia.Skia_jll) == SKIA_VERSION || return nothing
+  OWN_SKIA === nothing && Base.pkgversion(Skia.Skia_jll) != SKIA_VERSION && return nothing
   env = get(ENV, "MINIFB_METAL_LIB", "")
   isempty(env) ? built_library() : env
 end
