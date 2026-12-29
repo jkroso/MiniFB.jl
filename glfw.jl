@@ -438,6 +438,19 @@ function redraw(w::AbstractWindow)
   nothing
 end
 
+"""
+Send macOS the changes to the screen that it hasn't had yet. A closed window
+stays on the screen until then, and after the last one closes, the program
+might never handle events again. To handle them once isn't always enough.
+"""
+flush_screen!() = begin
+  Sys.isapple() || return nothing
+  ccall(:objc_msgSend, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}),
+        ccall(:objc_getClass, Ptr{Cvoid}, (Cstring,), "CATransaction"),
+        ccall(:sel_registerName, Ptr{Cvoid}, (Cstring,), "flush"))
+  nothing
+end
+
 function shut!(w::AbstractWindow)
   id = objectid(w)
   if is_metal_window(w)
@@ -453,6 +466,7 @@ function shut!(w::AbstractWindow)
     invokelatest(drop_gpu!, w)
     GLFW.DestroyWindow(window)
   end
+  flush_screen!()
   empty!(w.glfw)
   filter!(o -> o !== w, windows)
   delete!(stale, id)
