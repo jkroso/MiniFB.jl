@@ -20,8 +20,9 @@ msg(obj, name, arg) = ccall(:objc_msgSend, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}, 
 nsstring(s) = ccall(:objc_msgSend, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}, Cstring), cls("NSString"), sel("stringWithUTF8String:"), s)
 int(obj, name) = ccall(:objc_msgSend, Cint, (Ptr{Cvoid}, Ptr{Cvoid}), obj, sel(name))
 
-"The name that macOS has for the app in front"
+"The name that macOS has for the app in front. A program only hears that it changed when it handles macOS's events."
 app_in_front() = begin
+  MiniFB.poll_events()
   id = msg(msg(msg(cls("NSWorkspace"), "sharedWorkspace"), "frontmostApplication"), "bundleIdentifier")
   id == C_NULL ? "" : unsafe_string(ccall(:objc_msgSend, Cstring, (Ptr{Cvoid}, Ptr{Cvoid}), id, sel("UTF8String")))
 end
