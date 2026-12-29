@@ -23,16 +23,16 @@ glfw_nsgl_context(win::GLFW.Window) = begin
 end
 
 read_metal_px(w::Window, x::Real, y::Real) = begin
-  fb = GLFW.GetFramebufferSize(w.glfw[1])
-  s = fb.width / w.size[1].value
+  fb_w, _ = MiniFB.framebuffer_size(w)
+  s = fb_w / w.size[1].value
   MB.window_read_pixel(MiniFB.metal_windows[objectid(w)], round(Int, x * s), round(Int, y * s))
 end
 
 read_gl_px(w::Window, x::Real, y::Real) = begin
-  fb = GLFW.GetFramebufferSize(w.glfw[1])
-  s = fb.width / w.size[1].value
+  fb_w, fb_h = MiniFB.framebuffer_size(w)
+  s = fb_w / w.size[1].value
   p = zeros(UInt8, 4)
-  glReadPixels(round(Int, x * s), round(Int, fb.height - y * s), 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, p)
+  glReadPixels(round(Int, x * s), round(Int, fb_h - y * s), 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, p)
   Tuple(Int.(p))
 end
 
@@ -76,8 +76,11 @@ MiniFB.frame(w::Window) = begin
       g = SK.gpus[objectid(w)]
       metal_results[:is_metal] = is_metal_window(w)
       metal_results[:backend] = g.backend
-      metal_results[:client_api] = GLFW.GetWindowAttrib(w.glfw[1], GLFW.CLIENT_API)
-      metal_results[:nsgl_ctx] = glfw_nsgl_context(w.glfw[1])
+      metal_results[:glfw_empty] = isempty(w.glfw)
+      if MiniFB.backend_name() === :glfw
+        metal_results[:client_api] = GLFW.GetWindowAttrib(w.glfw[1], GLFW.CLIENT_API)
+        metal_results[:nsgl_ctx] = glfw_nsgl_context(w.glfw[1])
+      end
       metal_results[:size1] = g.size
       metal_results[:out1] = out
       metal_results[:px_bg1] = read_metal_px(w, 150, 100)
@@ -200,8 +203,12 @@ if Sys.isapple() && metal_available()
   @testset "Metal window creation, zero OpenGL context, opaque toggle" begin
     @test metal_results[:is_metal] === true
     @test metal_results[:backend] === :metal
-    @test metal_results[:client_api] == Int(GLFW.NO_API)
-    @test metal_results[:nsgl_ctx] == C_NULL
+    if MiniFB.backend_name() === :glfw
+      @test metal_results[:client_api] == Int(GLFW.NO_API)
+      @test metal_results[:nsgl_ctx] == C_NULL
+    else
+      @test metal_results[:glfw_empty] === true
+    end
     @test metal_results[:out1] isa Drawn
     @test metal_results[:px_bg1] == ORANGE
     @test metal_results[:px_sq1] == BLUE
@@ -248,26 +255,28 @@ if Sys.isapple() && metal_available()
     @test isempty(SK.gpus)
   end
 
-  MiniFB.use_metal[] = false
-  try
-    open(w_gl)
-  finally
-    MiniFB.use_metal[] = true
-  end
+  if MiniFB.backend_name() === :glfw
+    MiniFB.use_metal[] = false
+    try
+      open(w_gl)
+    finally
+      MiniFB.use_metal[] = true
+    end
 
-  @testset "use_metal[] = false opens clean OpenGL fallback window" begin
-    @test gl_results[:is_metal] === false
-    @test gl_results[:backend] === :gl
-    @test gl_results[:nsgl_ctx] != C_NULL
-    @test gl_results[:opaque_ret] === false
-    @test gl_results[:is_metal_ctx] === false
-    @test gl_results[:offscreen_ctx_after_check] == C_NULL
-    @test gl_results[:gl_cache_limit] > 0
-    @test gl_results[:offscreen_ctx_after_limit] == C_NULL
-    @test gl_results[:px_bg] == ORANGE
-    @test gl_results[:px_sq] == BLUE
-    @test isempty(MiniFB.metal_windows)
-    @test isempty(SK.gpus)
+    @testset "use_metal[] = false opens clean OpenGL fallback window" begin
+      @test gl_results[:is_metal] === false
+      @test gl_results[:backend] === :gl
+      @test gl_results[:nsgl_ctx] != C_NULL
+      @test gl_results[:opaque_ret] === false
+      @test gl_results[:is_metal_ctx] === false
+      @test gl_results[:offscreen_ctx_after_check] == C_NULL
+      @test gl_results[:gl_cache_limit] > 0
+      @test gl_results[:offscreen_ctx_after_limit] == C_NULL
+      @test gl_results[:px_bg] == ORANGE
+      @test gl_results[:px_sq] == BLUE
+      @test isempty(MiniFB.metal_windows)
+      @test isempty(SK.gpus)
+    end
   end
 
   @testset "skia.jl Metal forwarding helpers" begin

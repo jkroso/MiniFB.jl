@@ -1,9 +1,8 @@
 @use "github.com/jkroso/Units.jl" Angle Radian
-@use "." AbstractWindow int flt Drawn drop_gpu! metal_windows is_metal_window
+@use "." AbstractWindow int flt Drawn drop_gpu! metal_windows is_metal_window framebuffer_size make_context_current
 @use "./metal_bridge" => MetalBridge
 @use Colors...
 @use Skia
-@use GLFW
 @use ModernGL: GLint, glBindFramebuffer, GL_FRAMEBUFFER, glGetFramebufferAttachmentParameteriv, GL_STENCIL,
                GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE, glGetError, GL_NO_ERROR
 
@@ -470,8 +469,7 @@ must be the current one.
 """
 gpu!(w::AbstractWindow) = begin
   id = objectid(w)
-  fb = GLFW.GetFramebufferSize(w.glfw[1])
-  size = (Int(fb.width), Int(fb.height))
+  size = framebuffer_size(w)
   (size[1] <= 0 || size[2] <= 0) && return :empty
   g = get(gpus, id, nothing)
   if is_metal_window(w)
@@ -617,7 +615,7 @@ with the CPU and returns the pixels.
 drawing(f::Function, w::AbstractWindow, args...; dirty=nothing, scroll_blit=nothing) = begin
   id = objectid(w)
   if use_gpu[] && isopen(w) && !(id in no_gpu)
-    is_metal_window(w) || GLFW.MakeContextCurrent(w.glfw[1])
+    make_context_current(w)
     g = try
       gpu!(w)
     catch e

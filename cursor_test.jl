@@ -11,7 +11,6 @@
 @use "github.com/jkroso/Font.jl/units" px
 @use GeometryBasics: Vec2
 @use Colors: RGBA, N0f8
-@use GLFW
 
 "Run `f` in a task on a thread that isn't the main one, and return what it returns"
 elsewhere(f) = begin
@@ -27,10 +26,12 @@ MiniFB.frame(w::Window) = (close(w); fill!(w.buffer, RGBA{N0f8}(0.8, 0.5, 0.2, 1
 
 @testset "a cursor that's no longer used is destroyed on the main thread" begin
   @test Threads.nthreads() > 1
-  c = MiniFB.Cursor(GLFW.HAND_CURSOR)
+  c = MiniFB.Cursor(:hand)
+  h = c.handle
+  @test h !== nothing && h != C_NULL
   # The garbage collector can run the finalizer on another thread, as it did beside hot_reload.jl's watcher
   @test elsewhere(() -> try MiniFB.destroy(c); true catch e; e end) === true
-  @test c.glfw in MiniFB.unused_cursors
+  @test h in MiniFB.unused_cursors
   # The loop destroys it on the main thread
   w = Window(title="cursor test", size=Vec2{px}(200px, 100px), position=Vec2{px}(60px, 60px))
   open(w)

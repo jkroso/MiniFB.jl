@@ -2,13 +2,12 @@
 # and zero-size (minimized) CPU draw safety. Run with `julia --project=. windows_test.jl`.
 @use Test: @test, @testset
 @use "./main" => MiniFB
-@use "./main" Window Screen Drawn px
+@use "./main" Window Screen Drawn virtual_screen px
 @use "./skia" => SK
 @use GeometryBasics: Vec2
-@use GLFW
 
 @testset "Windows HiDPI cursor scaling" begin
-  hidpi = Screen(GLFW.Monitor(C_NULL), Vec2{px}(1920px, 1080px), Vec2{px}(0px, 0px), Vec2{Float32}(2f0, 2f0), "virtual")
+  hidpi = virtual_screen()
   w = Window(size=(800px, 600px), screen=hidpi)
 
   @test MiniFB.win_scale(w; windows=true) == Vec2{Float32}(2f0, 2f0)

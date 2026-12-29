@@ -13,7 +13,6 @@
 @use "github.com/jkroso/Font.jl/units" px
 @use GeometryBasics: Vec2
 @use Colors: RGBA, N0f8
-@use GLFW
 
 "Run `f` on the main thread in `seconds`, when the loop next lets macOS handle events"
 after(f, seconds) =
@@ -52,7 +51,7 @@ MiniFB.frame(w::Window) = begin
     else
       w in slowed && Libc.systemsleep(SLOW[w])
       # Only the catch-up draws this size, since nothing wakes the loop
-      now == (380, 250) && (close(w); GLFW.PostEmptyEvent())
+      now == (380, 250) && (close(w); MiniFB.wake!())
     end
     time() > deadline && close(w)   # so a test that goes wrong doesn't wait for ever
     fill!(w.buffer, RGBA{N0f8}(0.8, 0.5, 0.2, 1))
@@ -66,9 +65,9 @@ const seen = Ref((0, 0))
 
 grow(_) = begin
   before = length(frames)
-  GLFW.SetWindowSize(a.glfw[1], 360, 240)
+  MiniFB.trigger_live_resize!(a, 360, 240)
   seen[] = (before, length(frames))
-  GLFW.PostEmptyEvent()
+  MiniFB.wake!()
   nothing
 end
 
@@ -81,15 +80,15 @@ give_up(_) = begin
   for w in (b, c)
     isopen(w) && (push!(gave_up, w); close(w))
   end
-  GLFW.PostEmptyEvent()
+  MiniFB.wake!()
   nothing
 end
 
 squeeze!(w) = begin
   push!(slowed, w)
-  GLFW.SetWindowSize(w.glfw[1], 360, 240)   # drawn at once, since the window has rested since its first frame
+  MiniFB.trigger_live_resize!(w, 360, 240)   # drawn at once, since the window has rested since its first frame
   before = length(frames)
-  set = @elapsed GLFW.SetWindowSize(w.glfw[1], 380, 250)   # skipped, since the window hasn't rested at all
+  set = @elapsed MiniFB.trigger_live_resize!(w, 380, 250)   # skipped, since the window hasn't rested at all
   squeezed[w] = (length(frames) > before, set, time())
   after(@cfunction(give_up, Cvoid, (Ptr{Cvoid},)), 5)
   nothing

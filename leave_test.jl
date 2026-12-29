@@ -8,7 +8,6 @@
 @use "github.com/jkroso/Font.jl/units" px
 @use GeometryBasics: Vec2
 @use Colors: RGBA, N0f8
-@use GLFW
 
 const LEFT = Ref(0)
 MiniFB.onmouseleave(::Window) = (LEFT[] += 1; nothing)
@@ -16,9 +15,10 @@ MiniFB.onmouseleave(::Window) = (LEFT[] += 1; nothing)
 sel(name) = ccall(:sel_registerName, Ptr{Cvoid}, (Cstring,), name)
 "Tell the view of `w` what macOS tells it when the mouse goes out of it"
 exit!(w) = begin
-  win = ccall((:glfwGetCocoaWindow, GLFW.libglfw), Ptr{Cvoid}, (GLFW.Window,), w.glfw[1])
+  win = MiniFB.native_handle(w)
   view = ccall(:objc_msgSend, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}), win, sel("contentView"))
   ccall(:objc_msgSend, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}), view, sel("mouseExited:"), C_NULL)
+  MiniFB.drain_events!()
 end
 
 const SEEN = Int[]

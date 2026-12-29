@@ -12,7 +12,6 @@
 @use GeometryBasics: Vec2
 @use Colors: RGB
 @use ModernGL: glReadPixels, GL_RGBA, GL_UNSIGNED_BYTE
-@use GLFW
 
 const w = Window(title="gpu test", size=Vec2{px}(300px, 200px), position=Vec2{px}(60px, 60px))
 
@@ -21,13 +20,13 @@ The colour of the pixel `x`, `y` points from the top left of window `w`, in
 the frame that's about to be shown, as red, green, blue and alpha from 0 to 255
 """
 pixel(w, x, y) = begin
-  fb = GLFW.GetFramebufferSize(w.glfw[1])
-  s = fb.width / w.size[1].value
+  fb_w, fb_h = MiniFB.framebuffer_size(w)
+  s = fb_w / w.size[1].value
   if MiniFB.is_metal_window(w)
     return SK.MetalBridge.window_read_pixel(MiniFB.metal_windows[objectid(w)], round(Int, x * s), round(Int, y * s))
   end
   p = zeros(UInt8, 4)
-  glReadPixels(round(Int, x * s), round(Int, fb.height - y * s), 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, p)
+  glReadPixels(round(Int, x * s), round(Int, fb_h - y * s), 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, p)
   Tuple(Int.(p))
 end
 
@@ -81,13 +80,13 @@ sel(name) = ccall(:sel_registerName, Ptr{Cvoid}, (Cstring,), name)
 
 "Take a picture of the window as macOS shows it, then close it"
 shoot(_) = begin
-  ns = ccall((:glfwGetCocoaWindow, GLFW.libglfw), Ptr{Cvoid}, (GLFW.Window,), w.glfw[1])
+  ns = MiniFB.native_handle(w)
   number = ccall(:objc_msgSend, Clong, (Ptr{Cvoid}, Ptr{Cvoid}), ns, sel("windowNumber"))
   path = tempname() * ".png"
   run(`screencapture -x -o -l $number $path`)
   shown[] = path
   close(w)
-  GLFW.PostEmptyEvent()
+  MiniFB.wake!()
   nothing
 end
 
