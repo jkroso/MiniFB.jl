@@ -286,6 +286,9 @@ const closing_windows = Set{UInt}()
 const last_scroll_by_wheel = Ref(false)
 const quit_requested = Threads.Atomic{Bool}(false)
 const animating_active = Ref(false)
+const in_live_resize_cb = Ref(false)
+const drag_enter_fn = Ref{Any}(nothing)
+const drag_drop_fn = Ref{Any}(nothing)
 const event_text_buf = Vector{UInt8}(undef, 65536)
 
 function __init__()
@@ -295,6 +298,9 @@ function __init__()
   last_scroll_by_wheel[] = false
   quit_requested[] = false
   animating_active[] = false
+  in_live_resize_cb[] = false
+  drag_enter_fn[] = nothing
+  drag_drop_fn[] = nothing
   nothing
 end
 
@@ -330,14 +336,22 @@ available() = Sys.isapple() && MetalBridge.available() && resolve() !== nothing
 # --- AppKit quit delegate (handles menu Quit / ⌘Q cleanly) -------------------
 
 app_should_terminate(::Ptr{Cvoid}, ::Ptr{Cvoid}, ::Ptr{Cvoid})::UInt = begin
-  quit_requested[] = true
-  wake!()
+  try
+    quit_requested[] = true
+    wake!()
+  catch e
+    @error "MiniFB app_should_terminate failed" exception=(e, catch_backtrace())
+  end
   UInt(0)   # NSTerminateCancel: let MiniFB run onclosing checks and close windows cleanly
 end
 
 app_quit_apple_event(::Ptr{Cvoid}, ::Ptr{Cvoid}, ::Ptr{Cvoid}, ::Ptr{Cvoid})::Cvoid = begin
-  quit_requested[] = true
-  wake!()
+  try
+    quit_requested[] = true
+    wake!()
+  catch e
+    @error "MiniFB app_quit_apple_event failed" exception=(e, catch_backtrace())
+  end
   nothing
 end
 
@@ -552,14 +566,24 @@ end
 # --- Live resize callback (called synchronously inside CATransaction) --------
 
 function live_resize_cb(mac_win::Ptr{Cvoid})::Cvoid
-  w = get(handle_to_window, mac_win, nothing)
-  w === nothing && return nothing
-  stale!(w)
-  lw, lh = get_size(mac_win)
-  fbw, fbh = get_fb_size(mac_win)
-  sync_size!(w, Vec2{px}(px(lw), px(lh)))
-  invokelatest(onbuffer_resize, w, (fbw, fbh))
-  draw_now_fn[](w)
+  in_live_resize_cb[] && return nothing
+  in_live_resize_cb[] = true
+  try
+    w = get(handle_to_window, mac_win, nothing)
+    (w === nothing || w.handle != mac_win || !isopen(w) || should_close(w)) && return nothing
+    stale!(w)
+    lw, lh = get_size(mac_win)
+    fbw, fbh = get_fb_size(mac_win)
+    sync_size!(w, Vec2{px}(px(lw), px(lh)))
+    (w.handle != mac_win || !isopen(w) || should_close(w)) && return nothing
+    invokelatest(onbuffer_resize, w, (fbw, fbh))
+    (w.handle != mac_win || !isopen(w) || should_close(w)) && return nothing
+    draw_now_fn[](w)
+  catch e
+    @error "MiniFB live_resize_cb failed" exception=(e, catch_backtrace())
+  finally
+    in_live_resize_cb[] = false
+  end
   nothing
 end
 
@@ -648,12 +672,15 @@ end
 function shut!(w::AbstractWindow)
   id = objectid(w)
   mac_win = w.handle
+  s = resolve()
+  if mac_win != C_NULL
+    s === nothing || ccall(s.window_set_live_resize_cb, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}), mac_win, C_NULL)
+    delete!(handle_to_window, mac_win)
+  end
   invokelatest(drop_gpu!, w)
   mw = pop!(metal_windows, id, C_NULL)
   mw == C_NULL || MetalBridge.window_destroy(mw)
   if mac_win != C_NULL
-    delete!(handle_to_window, mac_win)
-    s = resolve()
     s === nothing || ccall(s.window_destroy, Cvoid, (Ptr{Cvoid},), mac_win)
     setfield!(w, :handle, C_NULL)
   end
@@ -734,6 +761,7 @@ mac_mouse_button(button::Int32) =
 
 function handle_quit_request!()
   for win in copy(windows)
+    (!isopen(win) || should_close(win)) && continue
     if allow_close(win)
       push!(closing_windows, objectid(win))
     else
@@ -752,7 +780,7 @@ function dispatch_event!(evt::MacEvent, text::String)
   end
 
   w = get(handle_to_window, evt.window, nothing)
-  w === nothing && return nothing
+  (w === nothing || !isopen(w) || should_close(w)) && return nothing
 
   if kind == MAC_EVT_KEY
     stale!(w)
@@ -893,6 +921,7 @@ end
 
 terminate!() = begin
   set_animating!(false)
+  set_drag_handler!(nothing, nothing)
   foreach(shut!, copy(windows))
   destroy_unused_cursors!()
   s = resolve()
@@ -981,11 +1010,37 @@ register_drag_types!(w::AbstractWindow, types::AbstractVector{<:AbstractString})
   w
 end
 
-set_drag_handler!(enter_cb::Union{Nothing,Ptr{Cvoid}}, drop_cb::Union{Nothing,Ptr{Cvoid}}) = begin
+function drag_enter_trampoline(nswin::Ptr{Cvoid}, sender::Ptr{Cvoid})::UInt64
+  fn = drag_enter_fn[]
+  fn === nothing && return UInt64(0)
+  try
+    UInt64(invokelatest(fn, nswin, sender))
+  catch e
+    @error "MiniFB drag enter handler failed" exception=(e, catch_backtrace())
+    UInt64(0)
+  end
+end
+
+function drag_drop_trampoline(nswin::Ptr{Cvoid}, sender::Ptr{Cvoid})::Bool
+  fn = drag_drop_fn[]
+  fn === nothing && return false
+  try
+    Bool(invokelatest(fn, nswin, sender))
+  catch e
+    @error "MiniFB drag drop handler failed" exception=(e, catch_backtrace())
+    false
+  end
+end
+
+set_drag_handler!(enter_cb, drop_cb) = begin
+  drag_enter_fn[] = enter_cb isa Function ? enter_cb : nothing
+  drag_drop_fn[] = drop_cb isa Function ? drop_cb : nothing
   s = resolve()
   s === nothing && return nothing
-  eptr = enter_cb === nothing ? C_NULL : enter_cb
-  dptr = drop_cb === nothing ? C_NULL : drop_cb
+  eptr = enter_cb isa Function ? @cfunction(drag_enter_trampoline, UInt64, (Ptr{Cvoid}, Ptr{Cvoid})) :
+         enter_cb isa Ptr{Cvoid} ? enter_cb : C_NULL
+  dptr = drop_cb isa Function ? @cfunction(drag_drop_trampoline, Bool, (Ptr{Cvoid}, Ptr{Cvoid})) :
+         drop_cb isa Ptr{Cvoid} ? drop_cb : C_NULL
   ccall(s.set_drag_callbacks, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}), eptr, dptr)
   nothing
 end

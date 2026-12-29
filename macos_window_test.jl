@@ -1,6 +1,6 @@
 # Comprehensive end-to-end tests for the native macOS AppKit + Metal MiniFB backend.
 # Run with `KIP_FROZEN=1 julia -O0 --threads=4 --project=/Users/jake/Desktop/JuliaLang/Ladder macos_window_test.jl`.
-@use Test: @test, @testset
+@use Test: @test, @testset, @test_logs
 @use "./main" => MiniFB
 @use "./main" Window AbstractWindow Drawn Keys KeyPress KeyRelease MouseMove Typed Cursor Screen
 @use "./main" virtual_screen screens primary_screen native_handle is_focused front!
@@ -159,6 +159,27 @@ if Sys.isapple() && backend_name() === :macos
 
       MacOS.dispatch_event!(MacOS.MacEvent(MacOS.MAC_EVT_FILE_DROP, UInt32(0), pw.handle, Int32(0), Int32(2), 0.0, 0.0), "/tmp/a.txt\0/tmp/b.md")
       @test pw.log[6] == (:drop, ["/tmp/a.txt", "/tmp/b.md"])
+
+      # Closing window ignores subsequent events and does not fire on_closing! twice
+      close_calls = Ref(0)
+      on_closing!(pw, () -> (close_calls[] += 1; true))
+      MacOS.dispatch_event!(MacOS.MacEvent(MacOS.MAC_EVT_CLOSE_REQUEST, UInt32(0), pw.handle, Int32(0), Int32(0), 0.0, 0.0), "")
+      MacOS.dispatch_event!(MacOS.MacEvent(MacOS.MAC_EVT_CLOSE_REQUEST, UInt32(0), pw.handle, Int32(0), Int32(0), 0.0, 0.0), "")
+      MacOS.dispatch_event!(MacOS.MacEvent(MacOS.MAC_EVT_TYPED, UInt32(0), pw.handle, Int32(0), Int32(0), 0.0, 0.0), "x")
+      @test close_calls[] == 1
+      @test length(pw.log) == 6
+      delete!(MacOS.closing_windows, objectid(pw))
+      MiniFB.clear_window_callbacks!(pw)
+
+      # Drag handler accepts Julia functions and swallows errors safely via trampolines
+      MiniFB.set_drag_handler!((win, sender) -> UInt64(1), (win, sender) -> true)
+      @test MacOS.drag_enter_trampoline(C_NULL, C_NULL) == UInt64(1)
+      @test MacOS.drag_drop_trampoline(C_NULL, C_NULL) === true
+      MiniFB.set_drag_handler!((win, sender) -> error("boom"), (win, sender) -> error("boom"))
+      @test (@test_logs (:error, r"drag enter") MacOS.drag_enter_trampoline(C_NULL, C_NULL)) == UInt64(0)
+      @test (@test_logs (:error, r"drag drop") MacOS.drag_drop_trampoline(C_NULL, C_NULL)) === false
+      MiniFB.set_drag_handler!(nothing, nothing)
+      @test MacOS.drag_enter_fn[] === nothing && MacOS.drag_drop_fn[] === nothing
     finally
       delete!(MacOS.handle_to_window, pw.handle)
     end

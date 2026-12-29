@@ -709,4 +709,4 @@ make_context_current(w::AbstractWindow) = begin
 end
 
 register_drag_types!(w::AbstractWindow, types::AbstractVector{<:AbstractString}) = w
-set_drag_handler!(enter_cb::Union{Nothing,Ptr{Cvoid}}, drop_cb::Union{Nothing,Ptr{Cvoid}}) = nothing
+set_drag_handler!(enter_cb, drop_cb) = nothing

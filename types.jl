@@ -456,6 +456,7 @@ function __init__()
   empty!(timed)
   empty!(focus_callbacks)
   empty!(closing_callbacks)
+  lock(() -> empty!(unused_cursors), unused_lock)
   looping[] = false
   idle[] = false
   woken[] = false

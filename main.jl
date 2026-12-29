@@ -63,7 +63,7 @@ getscreen(w::AbstractWindow) = backend().getscreen(w)
 set_opaque!(w::AbstractWindow, opaque::Bool) = backend().set_opaque!(w, opaque)
 make_context_current(w::AbstractWindow) = backend().make_context_current(w)
 register_drag_types!(w::AbstractWindow, types::AbstractVector{<:AbstractString}) = backend().register_drag_types!(w, types)
-set_drag_handler!(enter_cb::Union{Nothing,Ptr{Cvoid}}, drop_cb::Union{Nothing,Ptr{Cvoid}}) = backend().set_drag_handler!(enter_cb, drop_cb)
+set_drag_handler!(enter_cb, drop_cb) = backend().set_drag_handler!(enter_cb, drop_cb)
 
 # Forward GLFW key helper for existing unit tests (`keymap_test.jl`)
 handle_key!(args...) = GLFWBackend.handle_key!(args...)
