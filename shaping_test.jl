@@ -2,16 +2,19 @@
 # `julia --project=. shaping_test.jl`. The fonts they use come with macOS.
 @use Test: @test, @testset
 @use "./skia" SkiaFont measure_width text text_bounds text_offsets make_textblob drawing
-@use "./shaping" with_line glyph_runs
+@use "./shaping" with_line glyph_runs caret_offsets asked_offsets glyph_starts
 @use "github.com/jkroso/Font.jl/units" px
 @use Skia
 
 const helvetica = SkiaFont("Helvetica", 40px)
 const menlo = SkiaFont("Menlo", 40px)
 
-"Which pixels of a white picture `s` darkens or colours, as a matrix of true and false"
-ink(font, s; size=(400, 80)) = begin
-  picture = drawing(size; scale=(1.0, 1.0)) do canvas, _
+"""
+Which pixels of a white picture `s` darkens or colours, as a matrix of true and
+false. `scale` is how many pixels there are to a px each way, and a Retina screen has 2.
+"""
+ink(font, s; size=(400, 80), scale=1.0) = begin
+  picture = drawing(size; scale=(scale, scale)) do canvas, _
     Skia.sk_canvas_clear(canvas, 0xffffffff)
     paint = Skia.sk_paint_new()
     Skia.sk_paint_set_antialias(paint, true)
@@ -21,6 +24,7 @@ ink(font, s; size=(400, 80)) = begin
   [c != picture[1, 1] for c in picture]
 end
 columns(shape) = (cols = findall(>(0), vec(sum(shape, dims=1))); (first(cols), last(cols)))
+rows(shape) = columns(permutedims(shape))
 
 "How wide Skia alone says that `s` is"
 skia_width(font, s) = Skia.sk_font_measure_text(font.raw, pointer(s), UInt64(ncodeunits(s)), Skia.SK_TEXT_ENCODING_UTF8, C_NULL, C_NULL)
@@ -86,6 +90,27 @@ if Sys.isapple()
   end
 end
 
+Sys.isapple() && @testset "the caret goes where Core Text says" begin
+  offsets(font, s) = with_line(line -> (caret_offsets(line, s), asked_offsets(line, s), glyph_starts(line, s) !== nothing), font.style, s)
+  # The places that it reads off the glyphs are the ones that Core Text gives one at a time
+  for s in ("AVATAR To. Yes", "Hi 日本 x", "é ü", "office", "a\tb", "한국어", "  spaces  ")
+    quick, asked, read = offsets(helvetica, s)
+    @test read
+    @test quick ≈ asked atol=0.05
+  end
+  # An emoji of many characters, a letter with an accent after it, and Arabic are asked about
+  for s in ("a👨‍👩‍👧b", "🇦🇺", "e\u0301a", "سلام abc")
+    quick, asked, read = offsets(helvetica, s)
+    @test !read && quick == asked
+  end
+  # The caret doesn't go inside an emoji of many characters
+  @test text_offsets(helvetica, "👍🏽👨‍👩‍👧") ≈ [0; fill(measure_width(helvetica, "👍🏽"), 2); fill(measure_width(helvetica, "👍🏽👨‍👩‍👧"), 5)]
+  # Core Text reads the line from its start for each place, which took 0.2 s for a line this long
+  long = "word "^2000
+  text_offsets(helvetica, long)
+  @test minimum(@elapsed(text_offsets(helvetica, long)) for _ in 1:5) < 0.02
+end
+
 @testset "the ink is where text_bounds says" begin
   for s in ("AVATAR", "Hi 日本", "x 😀", "سلام")
     Sys.isapple() || isascii(s) || continue
@@ -95,4 +120,17 @@ end
     @test right - left > 0.8(b.right - b.left)
   end
   @test values(text_bounds(helvetica, " ")) == (0, 0, 0, 0) == values(text_bounds(helvetica, ""))
+end
+
+# macOS makes an emoji bigger than the letters beside it at small sizes. Skia
+# asked for one of twice the size on a Retina screen, and got it with nothing added.
+@testset "an emoji is as big on a Retina screen as on another" begin
+  for size in (Sys.isapple() ? (12, 16, 20, 32) : ()), s in ("😀", "🇦🇺", "日😀")
+    font = SkiaFont("Helvetica", size * px)
+    small, big = ink(font, s), ink(font, s, scale=2.0)
+    for edges in (columns, rows)
+      (a, z), (a2, z2) = edges(small), edges(big)
+      @test abs((a - 1) - (a2 - 1) / 2) <= 1.5 && abs(z - z2 / 2) <= 1.5   # a picture has faint pixels at its edges
+    end
+  end
 end

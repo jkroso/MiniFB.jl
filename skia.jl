@@ -1,7 +1,7 @@
 @use "github.com/jkroso/Units.jl" Angle Radian
 @use "." AbstractWindow int flt Drawn drop_gpu! metal_windows is_metal_window framebuffer_size make_context_current
 @use "./metal_bridge" => MetalBridge
-@use "./shaping" core_font line_style with_line line_width caret_offsets glyph_runs GlyphRun samefont fontsize typeface_of release retain
+@use "./shaping" core_font line_style with_line line_width caret_offsets glyph_runs GlyphRun samefont fontsize typeface_of has_pictures picture_fit release retain
 @use Colors...
 @use Skia
 @use ModernGL: GLint, glBindFramebuffer, GL_FRAMEBUFFER, glGetFramebufferAttachmentParameteriv, GL_STENCIL,
@@ -901,12 +901,19 @@ drawn_with(font::SkiaFont, core::Ptr{Cvoid}) = begin
   end
 end
 
-"A Skia text blob of `s`, or C_NULL when there's nothing to draw. The caller lets go of it with `sk_textblob_unref`."
-make_textblob(font::SkiaFont, s::String)::Ptr{Skia.sk_text_blob_t} = begin
+"""
+A Skia text blob of `s`, or C_NULL when there's nothing to draw. The caller lets
+go of it with `sk_textblob_unref`. `scale` is how much bigger the canvas makes
+what's drawn on it, which only matters to emoji: see `picture_fit`.
+"""
+make_textblob(font::SkiaFont, s::String, scale::Real=1)::Ptr{Skia.sk_text_blob_t} = begin
   shaped(font, s) || return GC.@preserve s Skia.sk_textblob_make_from_text(pointer(s), Csize_t(ncodeunits(s)), font.raw, Skia.SK_TEXT_ENCODING_UTF8)
   with_line(font.style, s) do line
     builder = Skia.sk_textblob_builder_new()
-    foreach(run -> add_run!(builder, drawn_with(font, run.font), run), glyph_runs(line))
+    for run in glyph_runs(line)
+      scale != 1 && !isempty(run.glyphs) && has_pictures(run.font) ? add_pictures!(builder, run, scale) :
+        add_run!(builder, drawn_with(font, run.font), run)
+    end
     blob = Skia.sk_textblob_builder_make(builder)
     Skia.sk_textblob_builder_delete(builder)
     blob
@@ -924,27 +931,49 @@ add_run!(builder, raw::Ptr{Skia.sk_font_t}, run::GlyphRun) = begin
   end
 end
 
+"Add a run of emoji that look the same on a canvas that's `scale` times as big"
+add_pictures!(builder, run::GlyphRun, scale::Real) = begin
+  size, right, up = picture_fit(run, scale)
+  typeface = typeface_of(run.font)
+  raw = Skia.sk_font_new_with_values(typeface, size, 1f0, 0f0)
+  add_run!(builder, raw, GlyphRun(run.font, run.glyphs, [(x + right, y + up) for (x, y) in run.places]))
+  Skia.sk_font_delete(raw)   # the blob keeps what it needs of these two
+  Skia.sk_typeface_unref(typeface)
+end
+
+"How much bigger `canvas` makes what's drawn on it"
+canvas_scale(canvas)::Float32 = begin
+  m = Ref{Skia.sk_matrix_t}()
+  Skia.sk_canvas_get_total_matrix(canvas, m)
+  (; scaleX, scaleY, skewX, skewY) = m[]
+  scale = sqrt(abs(scaleX * scaleY - skewX * skewY))
+  0 < scale < Inf ? scale : 1f0
+end
+
+"True when `s` could have an emoji in it. One is past ‼, or is a letter like © with a mark after it that's past ‼."
+may_have_pictures(s::String) = !isascii(s) && any(>=('‼'), s)
+
 mutable struct TextBlobHandle
   raw::Ptr{Skia.sk_text_blob_t}
   font::SkiaFont   # keep SkiaFont alive so `UInt(font.raw)` cannot be recycled while cached
   bounds::Union{Nothing,Skia.sk_rect_t}   # the edges of its ink, once `text_bounds` has asked
 end
 
-TextBlobHandle(font::SkiaFont, s::String) = begin
-  h = TextBlobHandle(make_textblob(font, s), font, nothing)
+TextBlobHandle(font::SkiaFont, s::String, scale::Float32) = begin
+  h = TextBlobHandle(make_textblob(font, s, scale), font, nothing)
   finalizer(x -> (x.raw == C_NULL || (Skia.sk_textblob_unref(x.raw); x.raw = C_NULL)), h)
 end
 
-const _textblob_cache = Dict{Tuple{UInt,String},TextBlobHandle}()
+const _textblob_cache = Dict{Tuple{UInt,String,Float32},TextBlobHandle}()
 const TEXTBLOB_CACHE_MAX = 4096
 
-function cached_textblob(font::SkiaFont, s::String)
-  Threads.threadid() == 1 || return TextBlobHandle(font, s)
-  key = (UInt(font.raw), s)
+function cached_textblob(font::SkiaFont, s::String, scale::Float32=1f0)
+  Threads.threadid() == 1 || return TextBlobHandle(font, s, scale)
+  key = (UInt(font.raw), s, scale)
   hit = get(_textblob_cache, key, nothing)
   hit !== nothing && return hit
   length(_textblob_cache) >= TEXTBLOB_CACHE_MAX && empty!(_textblob_cache)
-  _textblob_cache[key] = TextBlobHandle(font, s)
+  _textblob_cache[key] = TextBlobHandle(font, s, scale)
 end
 
 """
@@ -957,7 +986,7 @@ text(canvas, pos, font, color, str) =
 text(canvas, pos, font, paint::Ptr{Skia.sk_paint_t}, str) = begin
   s = str isa String ? str : String(str)
   isempty(s) && return nothing
-  h = cached_textblob(font, s)
+  h = cached_textblob(font, s, shaped(font, s) && may_have_pictures(s) ? canvas_scale(canvas) : 1f0)
   # A blob with no glyphs in it is C_NULL, as one of nothing but spaces can be
   h.raw == C_NULL || GC.@preserve h Skia.sk_canvas_draw_text_blob(canvas, h.raw, flt(pos[1]), flt(pos[2]), paint)
   nothing
@@ -1003,6 +1032,7 @@ text_offsets(font::SkiaFont, str::AbstractString)::Vector{Float32} = begin
   s = String(str)
   isempty(s) && return Float32[0]
   shaped(font, s) && return with_line(line -> caret_offsets(line, s), font.style, s)
+  font.mono && isascii(s) && return width_of(font, "x") .* (0:length(s))
   Float32[0; cumsum(width_of(font, string(c)) for c in s)]
 end
 

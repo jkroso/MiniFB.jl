@@ -13,6 +13,7 @@
 # There's no Core Text off the Mac. `core_font` gives C_NULL there, and text is
 # drawn by Skia alone.
 @use Skia
+import Base.Unicode: graphemes
 
 const CT = "/System/Library/Frameworks/CoreText.framework/CoreText"
 const CF = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
@@ -96,23 +97,68 @@ with_line(f, style::CFRef, s::String) = begin
   end
 end
 
+const CFRange = NTuple{2,Clong}   # (0, 0) is all of a run
+
+line_runs(line::CFRef) = begin
+  runs = ccall((:CTLineGetGlyphRuns, CT), CFRef, (CFRef,), line)
+  [ccall((:CFArrayGetValueAtIndex, CF), CFRef, (CFRef, Clong), runs, i - 1)
+   for i in 1:ccall((:CFArrayGetCount, CF), Clong, (CFRef,), runs)]
+end
+
+glyph_count(run::CFRef) = ccall((:CTRunGetGlyphCount, CT), Clong, (CFRef,), run)
+
+glyph_places(run::CFRef) = begin
+  places = Vector{NTuple{2,Float64}}(undef, glyph_count(run))
+  ccall((:CTRunGetPositions, CT), Cvoid, (CFRef, CFRange, Ptr{NTuple{2,Float64}}), run, (0, 0), places)
+  places
+end
+
 "How wide a line is, with the spaces at its end"
 line_width(line::CFRef) = Float32(ccall((:CTLineGetTypographicBounds, CT), Float64, (CFRef, CFRef, CFRef, CFRef), line, C_NULL, C_NULL, C_NULL))
 
 """
 How far from the left of the line the caret is before each letter of `s`, and
 after the last. In text that reads from right to left, it goes from right to left.
+A letter can be many characters, like a flag. The caret doesn't go inside it, so
+its characters all have the place after it.
 """
 caret_offsets(line::CFRef, s::AbstractString) = begin
-  # Core Text counts in the units of UTF-16, where a letter past the first 65536 is two
+  places = glyph_starts(line, s)
+  places === nothing ? asked_offsets(line, s) : push!(places, line_width(line))
+end
+
+"""
+Where the glyph of each letter of `s` starts, when they go from left to right
+with one glyph to each letter, as nearly all text does. If not, it's nothing.
+"""
+glyph_starts(line::CFRef, s::AbstractString) = begin
+  length(graphemes(s)) == length(s) || return nothing   # the caret goes over a letter and its accent together
+  starts, letters, i = Float32[], Iterators.Stateful(s), 0
+  for run in line_runs(line)
+    ccall((:CTRunGetStatus, CT), UInt32, (CFRef,), run) == 0 || return nothing
+    of = Vector{Clong}(undef, glyph_count(run))   # the letter that each glyph is of
+    ccall((:CTRunGetStringIndices, CT), Cvoid, (CFRef, CFRange, Ptr{Clong}), run, (0, 0), of)
+    for (at, place) in zip(of, glyph_places(run))
+      (isempty(letters) || at != i) && return nothing
+      i += codepoint_units(popfirst!(letters))
+      push!(starts, place[1])
+    end
+  end
+  isempty(letters) ? starts : nothing
+end
+
+"The places of the caret as Core Text gives them, one at a time. It reads the line from its start for each."
+asked_offsets(line::CFRef, s::AbstractString) = begin
   at(i) = Float32(ccall((:CTLineGetOffsetForStringIndex, CT), Float64, (CFRef, Clong, CFRef), line, i, C_NULL))
   offsets, i = Float32[at(0)], 0
-  for c in s
-    i += codepoint_units(c)
-    push!(offsets, at(i))
+  for letter in graphemes(s)
+    i += sum(codepoint_units, letter)
+    append!(offsets, fill(at(i), length(letter)))   # inside a letter, Core Text can answer 0
   end
   offsets
 end
+
+"How many characters `c` is to Core Text, which counts in the units of UTF-16. A letter past the first 65536 is two."
 codepoint_units(c::Char) = isvalid(c) && UInt32(c) > 0xffff ? 2 : 1
 
 "Glyphs that are side by side in one font, and where each goes. `font` is Core Text's, and it's the line's to keep."
@@ -122,24 +168,45 @@ struct GlyphRun
   places::Vector{NTuple{2,Float64}}   # from the left of the line, and up from where its letters stand
 end
 
-glyph_runs(line::CFRef) = begin
-  runs = ccall((:CTLineGetGlyphRuns, CT), CFRef, (CFRef,), line)
-  GlyphRun[glyph_run(ccall((:CFArrayGetValueAtIndex, CF), CFRef, (CFRef, Clong), runs, i - 1))
-           for i in 1:ccall((:CFArrayGetCount, CF), Clong, (CFRef,), runs)]
-end
-
-const CFRange = NTuple{2,Clong}   # (0, 0) is all of a run
+glyph_runs(line::CFRef) = map(glyph_run, line_runs(line))
 glyph_run(run::CFRef) = begin
-  n = ccall((:CTRunGetGlyphCount, CT), Clong, (CFRef,), run)
-  glyphs, places = Vector{UInt16}(undef, n), Vector{NTuple{2,Float64}}(undef, n)
+  glyphs = Vector{UInt16}(undef, glyph_count(run))
   ccall((:CTRunGetGlyphs, CT), Cvoid, (CFRef, CFRange, Ptr{UInt16}), run, (0, 0), glyphs)
-  ccall((:CTRunGetPositions, CT), Cvoid, (CFRef, CFRange, Ptr{NTuple{2,Float64}}), run, (0, 0), places)
   font = ccall((:CFDictionaryGetValue, CF), CFRef, (CFRef, CFRef), ccall((:CTRunGetAttributes, CT), CFRef, (CFRef,), run), font_key())
-  GlyphRun(font, glyphs, places)
+  GlyphRun(font, glyphs, glyph_places(run))
 end
 
 samefont(a::CFRef, b::CFRef) = a == b || ccall((:CFEqual, CF), Bool, (CFRef, CFRef), a, b)
 fontsize(font::CFRef) = Float32(ccall((:CTFontGetSize, CT), Float64, (CFRef,), font))
+
+"True when the letters of `font` are pictures in colour, as emoji are"
+has_pictures(font::CFRef) = ccall((:CTFontGetSymbolicTraits, CT), UInt32, (CFRef,), font) & (1 << 13) != 0
+
+"The edges of the picture of `glyph` in `font` at `size`: its left, its bottom, its width and its height"
+picture_edges(font::CFRef, glyph::UInt16, size::Real) = begin
+  sized = ccall((:CTFontCreateCopyWithAttributes, CT), CFRef, (CFRef, Float64, CFRef, CFRef), font, size, C_NULL, C_NULL)
+  edges = ccall((:CTFontGetBoundingRectsForGlyphs, CT), NTuple{4,Float64}, (CFRef, UInt32, Ref{UInt16}, CFRef, Clong), sized, 0, glyph, C_NULL, 1)
+  release(sized)
+  edges
+end
+
+"""
+The size to ask Skia for, and how far right and up to move, so that an emoji on
+a canvas that's `scale` times as big looks as it does in other Mac apps.
+
+macOS draws an emoji bigger than the letters beside it: 1.25 times the size of
+the font up to size 16, and less and less more than it up to size 24. On a
+Retina screen Skia asks for an emoji of twice the size, which macOS draws with
+nothing added, so it came out small with a gap after it.
+"""
+picture_fit(run::GlyphRun, scale::Real) = begin
+  size, glyph = fontsize(run.font), first(run.glyphs)
+  left, bottom, _, tall = picture_edges(run.font, glyph, size)
+  tall *= scale
+  asked = min(max(tall / 1.25, 2tall - 24), tall)   # the size at which macOS draws it that tall
+  left2, bottom2 = picture_edges(run.font, glyph, asked) ./ scale
+  (Float32(asked / scale), left - left2, bottom - bottom2)
+end
 
 """
 The Skia typeface that draws the glyphs of Core Text's `font`. The caller lets
@@ -150,4 +217,4 @@ typeface_of(font::CFRef) =
   # than 16 bytes is handed back that way too, so Julia gives the memory. The pointer is the first 8 bytes of it.
   Ptr{Skia.sk_typeface_t}(ccall((:_Z24SkMakeTypefaceFromCTFontPK8__CTFont, Skia.libskia), NTuple{3,UInt}, (CFRef,), font)[1])
 
-export core_font, line_style, with_line, line_width, caret_offsets, glyph_runs, GlyphRun, samefont, fontsize, typeface_of
+export core_font, line_style, with_line, line_width, caret_offsets, glyph_runs, GlyphRun, samefont, fontsize, typeface_of, has_pictures, picture_fit
