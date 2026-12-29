@@ -117,8 +117,7 @@ struct MetalWindow {
 };
 
 struct OffscreenSurface {
-  // Keep lock declared before surface so ~SkSurface() runs while offscreen_mu is held.
-  std::unique_lock<std::recursive_mutex> lock;
+  bool use_window_ctx = false;
   sk_sp<SkSurface> surface;
   SkImageInfo info;
 };
@@ -409,26 +408,35 @@ extern "C" OffscreenSurface *minifb_metal_offscreen_create(
     auto surface = SkSurfaces::RenderTarget(
         ctx, skgpu::Budgeted::kNo, info, 1, kTopLeft_GrSurfaceOrigin, nullptr);
     if (!surface) return nullptr;
-    return new OffscreenSurface{std::move(lock), std::move(surface), info};
+    return new OffscreenSurface{use_window_ctx, std::move(surface), info};
   }
 }
 
 extern "C" SkSurface *minifb_metal_offscreen_surface(OffscreenSurface *s) {
   @autoreleasepool {
-    return s ? s->surface.get() : nullptr;
+    if (!s) return nullptr;
+    std::unique_lock<std::recursive_mutex> lock;
+    if (!s->use_window_ctx) lock = std::unique_lock<std::recursive_mutex>(runtime().offscreen_mu);
+    return s->surface.get();
   }
 }
 
 extern "C" SkCanvas *minifb_metal_offscreen_canvas(OffscreenSurface *s) {
   @autoreleasepool {
-    return (s && s->surface) ? s->surface->getCanvas() : nullptr;
+    if (!s) return nullptr;
+    std::unique_lock<std::recursive_mutex> lock;
+    if (!s->use_window_ctx) lock = std::unique_lock<std::recursive_mutex>(runtime().offscreen_mu);
+    return s->surface ? s->surface->getCanvas() : nullptr;
   }
 }
 
 extern "C" bool minifb_metal_offscreen_read(
     OffscreenSurface *s, void *rgba, size_t bytes, bool premul) {
   @autoreleasepool {
-    if (!s || !s->surface || !rgba) return false;
+    if (!s || !rgba) return false;
+    std::unique_lock<std::recursive_mutex> lock;
+    if (!s->use_window_ctx) lock = std::unique_lock<std::recursive_mutex>(runtime().offscreen_mu);
+    if (!s->surface) return false;
     SkAlphaType at = premul ? kPremul_SkAlphaType : kUnpremul_SkAlphaType;
     auto dst_info = s->info.makeAlphaType(at);
     if (bytes < dst_info.computeMinByteSize()) return false;
@@ -438,6 +446,9 @@ extern "C" bool minifb_metal_offscreen_read(
 
 extern "C" void minifb_metal_offscreen_destroy(OffscreenSurface *s) {
   @autoreleasepool {
+    if (!s) return;
+    std::unique_lock<std::recursive_mutex> lock;
+    if (!s->use_window_ctx) lock = std::unique_lock<std::recursive_mutex>(runtime().offscreen_mu);
     delete s;
   }
 }
