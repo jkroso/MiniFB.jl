@@ -14,6 +14,7 @@ struct Symbols
   window_create::Ptr{Cvoid}
   window_resize::Ptr{Cvoid}
   window_set_opaque::Ptr{Cvoid}
+  window_set_presents_with_transaction::Ptr{Cvoid}
   window_retained_surface::Ptr{Cvoid}
   window_present::Ptr{Cvoid}
   window_present_pixels::Ptr{Cvoid}
@@ -49,6 +50,7 @@ const SYMBOL_NAMES = (
   :minifb_metal_window_create,
   :minifb_metal_window_resize,
   :minifb_metal_window_set_opaque,
+  :minifb_metal_window_set_presents_with_transaction,
   :minifb_metal_window_retained_surface,
   :minifb_metal_window_present,
   :minifb_metal_window_present_pixels,
@@ -179,6 +181,13 @@ function window_set_opaque!(mw::Ptr, opaque::Bool; path=library())
   s = resolve(path)
   (s === nothing || mw == C_NULL) && return nothing
   ccall(s.window_set_opaque, Cvoid, (Ptr{Cvoid}, Bool), Ptr{Cvoid}(mw), opaque)
+  nothing
+end
+
+function window_set_presents_with_transaction!(mw::Ptr, on::Bool; path=library())
+  s = resolve(path)
+  (s === nothing || mw == C_NULL) && return nothing
+  ccall(s.window_set_presents_with_transaction, Cvoid, (Ptr{Cvoid}, Bool), Ptr{Cvoid}(mw), on)
   nothing
 end
 

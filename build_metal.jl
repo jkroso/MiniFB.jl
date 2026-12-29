@@ -1,5 +1,5 @@
 # julia --project=/path/to/project build_metal.jl
-# Compiles metal_bridge.mm into libminifb_skia_metal.dylib against Skia_jll.
+# Compiles metal_bridge.mm and macos_window.mm into libminifb_skia_metal.dylib against Skia_jll.
 # Skia_jll ships the binary without C++ headers, so we fetch and verify the
 # exact Skia source archive matching Skia_jll (reusing a cached archive when present).
 @use Downloads
@@ -46,15 +46,15 @@ function compile(out=default_path(); bundled=false)
   artifact = basename(dirname(libdir))
   rpath = bundled ? "@loader_path/../share/julia/artifacts/$artifact/lib" : libdir
   archive = headers()
-  source = joinpath(@__DIR__, "metal_bridge.mm")
+  sources = (joinpath(@__DIR__, "metal_bridge.mm"), joinpath(@__DIR__, "macos_window.mm"))
   mkpath(dirname(out))
   mktempdir(dirname(out)) do tmp
     run(`tar -xzf $archive -C $tmp --strip-components 1 skia-$REVISION/include skia-$REVISION/modules/skcms`)
     dylib = joinpath(tmp, MetalBridge.LIBRARY)
-    run(`clang++ -std=c++17 -O2 -fobjc-arc -DNDEBUG -DSK_GANESH -DSK_METAL
-         -mmacosx-version-min=12.0 -I$tmp -dynamiclib $source -o $dylib
+    run(`clang++ -std=c++17 -O2 -fobjc-arc -Wall -Wextra -Wno-unused-parameter -DNDEBUG -DSK_GANESH -DSK_METAL
+         -mmacosx-version-min=12.0 -I$tmp -dynamiclib $sources -o $dylib
          -L$libdir -lskia -framework Foundation -framework AppKit -framework QuartzCore
-         -framework CoreGraphics -framework Metal
+         -framework CoreGraphics -framework CoreVideo -framework Metal
          -Wl,-rpath,$rpath -Wl,-install_name,@rpath/$(MetalBridge.LIBRARY)`)
     mv(dylib, out, force=true)
   end

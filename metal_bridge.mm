@@ -231,6 +231,13 @@ extern "C" void minifb_metal_window_set_opaque(MetalWindow *mw, bool opaque) {
   }
 }
 
+extern "C" void minifb_metal_window_set_presents_with_transaction(MetalWindow *mw, bool on) {
+  @autoreleasepool {
+    if (!mw || !mw->layer) return;
+    mw->layer.presentsWithTransaction = on ? YES : NO;
+  }
+}
+
 extern "C" SkSurface *minifb_metal_window_retained_surface(MetalWindow *mw) {
   @autoreleasepool {
     return mw ? mw->retained.get() : nullptr;
@@ -286,8 +293,14 @@ extern "C" bool minifb_metal_window_present(MetalWindow *mw) {
 
     id<MTLCommandBuffer> cb = [rt.queue commandBuffer];
     if (!cb) return false;
-    [cb presentDrawable:drawable];
-    [cb commit];
+    if (mw->layer.presentsWithTransaction) {
+      [cb commit];
+      [cb waitUntilScheduled];
+      [drawable present];
+    } else {
+      [cb presentDrawable:drawable];
+      [cb commit];
+    }
     return true;
   }
 }
