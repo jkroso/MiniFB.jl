@@ -1,4 +1,4 @@
-@use ".." AbstractWindow frame onmouse onkey onscroll Vec2 px Keys KeyPress mm int
+@use ".." AbstractWindow frame onmouse onkey onscroll MouseMove Vec2 px Keys KeyPress mm int
 @use "github.com/jkroso/Prospects.jl" @def
 @use Colors...
 
@@ -28,8 +28,8 @@ function frame(w::GradientAnimation)
   repeat(row', y, 1)
 end
 
-function onmouse(w::GradientAnimation, pos::Vec2{px})
-  @show pos
+function onmouse(w::GradientAnimation, event::MouseMove)
+  @show event.position
 end
 
 function onscroll(w::GradientAnimation, delta::Vec2{px})

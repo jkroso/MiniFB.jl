@@ -2,7 +2,7 @@
 # only at the next input, and the app's answer said that it wouldn't quit,
 # which stops a Mac from restarting.
 #
-# It opens three real windows, one after the other, for about two seconds
+# It opens four real windows, one after the other, for about two seconds
 # each. Run it in Ladder's folder, whose version of Skia the Mac library needs:
 # `KIP_FROZEN=1 julia -O0 --threads=4 --project=. ../MiniFB.jl/quit_test.jl`.
 @use Test: @test, @testset
@@ -14,11 +14,23 @@
 
 const LATE = 8.0
 
+"When the window that's open now is late"
+const late_at = Ref(0.0)
+
+"Close the window if it's late. An earlier window's timer can end while a later one is open."
+close_late(::Ptr{Cvoid})::Cvoid = begin
+  time() < late_at[] - 0.5 && return nothing
+  foreach(close, copy(MiniFB.windows))
+  MiniFB.wake!()
+end
+
 "Have macOS close the window after `LATE` seconds, so a quit that isn't heard fails the test and doesn't hang it"
-wake_late() =
+wake_late() = begin
+  late_at[] = time() + LATE
   ccall(:dispatch_after_f, Cvoid, (UInt64, Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}),
         ccall(:dispatch_time, UInt64, (UInt64, Int64), 0, round(Int64, LATE * 1e9)),
-        cglobal(:_dispatch_main_q), C_NULL, @cfunction(_ -> (foreach(close, MiniFB.windows); MiniFB.wake!()), Cvoid, (Ptr{Cvoid},)))
+        cglobal(:_dispatch_main_q), C_NULL, @cfunction(close_late, Cvoid, (Ptr{Cvoid},)))
+end
 
 MiniFB.frame(::Window) = fill(RGBA{N0f8}(1, 1, 1, 1), 120, 200)
 
@@ -65,6 +77,12 @@ Sys.isapple() && @testset "quitting" begin
   # The menu bar has to hold Quit for ⌘Q to do anything
   @testset "⌘Q" begin
     @test 1.5 < open_for(_ -> press_quit(2.0), title="⌘Q test") < 4
+  end
+
+  # GLFW takes over the app's answer to ⌘Q when it starts. Version 3 of GLFW.jl starts it as soon as it loads
+  @testset "⌘Q once GLFW has started" begin
+    MiniFB.GLFWBackend.GLFW.Init()
+    @test 1.5 < open_for(_ -> press_quit(2.0), title="⌘Q with GLFW test") < 4
   end
 
   @testset "Quit in the app's menu" begin

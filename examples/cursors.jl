@@ -1,4 +1,4 @@
-@use ".." Window frame onmouse onkey onscroll Vec2 px Keys KeyPress mm
+@use ".." Window frame onmouse onkey MouseMove px Keys KeyPress mm
 @use Colors...
 @use GLFW...
 
@@ -22,13 +22,15 @@ end
 bucket(r::AbstractRange, num::Number) = (num - first(r)) ÷ step(r)
 inwindow((width,height), (x,y)) = (0 < x < width) && (0 < y < height)
 
-function onmouse(w::Window, pos::Vec2{px})
+function onmouse(w::Window, event::MouseMove)
+  pos = event.position
   inwindow(w.size, pos) || return
   width, height = w.size
   y,x = size(colors)
   xi = bucket(0px:(width÷x):width, pos[1])
   yi = bucket(0px:(height÷y):height, pos[2])
-  w.cursor = cursors[yi+1,xi+1]
+  # The tiles are whole pixels wide, so a few pixels are left over at the right and the bottom
+  w.cursor = cursors[min(yi+1, y), min(xi+1, x)]
 end
 
 onkey(w::Window, ::KeyPress{Keys.escape}) = close(w)

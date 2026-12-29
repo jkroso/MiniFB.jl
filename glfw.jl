@@ -338,11 +338,17 @@ function show!(w::AbstractWindow)
   end)
 
   GLFW.SetCursorEnterCallback(window, (_, entered) -> entered || mouse_left!(w))
-  GLFW.SetWindowFocusCallback(window, (_, front) -> begin
+  # Windows gives a window the keyboard while `ShowWindow` runs, before GLFW can tell this. So
+  # `show!` asks at the end, and the window hears it once, even if GLFW tells it later too.
+  heard = Ref(false)
+  hear_focus(front) = begin
+    front == heard[] && return
+    heard[] = front
     stale!(w)
     front || mouse_left!(w)
-    fire_focus!(w, Bool(front))
-  end)
+    fire_focus!(w, front)
+  end
+  GLFW.SetWindowFocusCallback(window, (_, front) -> hear_focus(Bool(front)))
 
   GLFW.SetMouseButtonCallback(window, function(_, button, action, mods)
     stale!(w)
@@ -397,6 +403,7 @@ function show!(w::AbstractWindow)
   stale!(w)
   invokelatest(onopen, w)
   invokelatest(onbuffer_resize, w, GLFW.GetFramebufferSize(window))
+  is_focused(w) && hear_focus(true)
   w
 end
 

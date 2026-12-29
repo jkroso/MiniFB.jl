@@ -343,13 +343,18 @@ available() = Sys.isapple() && MetalBridge.available() && resolve() !== nothing
 
 # --- AppKit quit delegate (handles menu Quit / ⌘Q cleanly) -------------------
 
-app_should_terminate(::Ptr{Cvoid}, ::Ptr{Cvoid}, ::Ptr{Cvoid})::UInt = begin
+"GLFW's own answer to ⌘Q, once `answer_quit!` has taken its place. It asks GLFW's windows to close."
+const glfw_should_terminate = Ref{Ptr{Cvoid}}(C_NULL)
+
+app_should_terminate(delegate::Ptr{Cvoid}, cmd::Ptr{Cvoid}, app::Ptr{Cvoid})::UInt = begin
   try
     quit_requested[] = true
     wake!()
   catch e
     @error "MiniFB app_should_terminate failed" exception=(e, catch_backtrace())
   end
+  glfw = glfw_should_terminate[]
+  glfw == C_NULL || ccall(glfw, UInt, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}), delegate, cmd, app)
   UInt(0)   # NSTerminateCancel: let MiniFB run onclosing checks and close windows cleanly
 end
 
@@ -363,6 +368,29 @@ app_quit_apple_event(::Ptr{Cvoid}, ::Ptr{Cvoid}, ::Ptr{Cvoid}, ::Ptr{Cvoid})::Cv
   nothing
 end
 
+"""
+Have macOS ask MiniFB when the user presses ⌘Q. macOS asks the app's delegate.
+GLFW sets its own when it starts, and version 3 of GLFW.jl starts GLFW as soon
+as it loads. That delegate asks only GLFW's windows to close, so MiniFB answers
+for it, and then lets it ask them. A delegate that the app itself set is left alone.
+"""
+answer_quit!(delegate::Ptr{Cvoid}=C_NULL) = begin
+  sel(name) = ccall(:sel_registerName, Ptr{Cvoid}, (Cstring,), name)
+  app = ccall(:objc_msgSend, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}),
+              ccall(:objc_getClass, Ptr{Cvoid}, (Cstring,), "NSApplication"), sel("sharedApplication"))
+  app == C_NULL && return nothing
+  existing = ccall(:objc_msgSend, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}), app, sel("delegate"))
+  if existing == C_NULL
+    delegate == C_NULL || ccall(:objc_msgSend, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}), app, sel("setDelegate:"), delegate)
+  elseif startswith(unsafe_string(ccall(:object_getClassName, Cstring, (Ptr{Cvoid},), existing)), "GLFW")
+    ours = @cfunction(app_should_terminate, UInt, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}))
+    old = ccall(:class_replaceMethod, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}, Cstring),
+                ccall(:object_getClass, Ptr{Cvoid}, (Ptr{Cvoid},), existing), sel("applicationShouldTerminate:"), ours, "Q@:@")
+    old == ours || (glfw_should_terminate[] = old)
+  end
+  nothing
+end
+
 install_quit_delegate!() = begin
   Sys.isapple() || return nothing
   sel(name) = ccall(:sel_registerName, Ptr{Cvoid}, (Cstring,), name)
@@ -370,7 +398,6 @@ install_quit_delegate!() = begin
   msg(obj, name) = ccall(:objc_msgSend, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}), obj, sel(name))
   app = msg(cls("NSApplication"), "sharedApplication")
   app == C_NULL && return nothing
-  existing = msg(app, "delegate")
   class = cls("MiniFBMacAppDelegate")
   if class == C_NULL
     class = ccall(:objc_allocateClassPair, Ptr{Cvoid}, (Ptr{Cvoid}, Cstring, Csize_t),
@@ -384,9 +411,7 @@ install_quit_delegate!() = begin
         class, sel("handleQuit:reply:"),
         @cfunction(app_quit_apple_event, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid})), "v@:@@")
   delegate = msg(msg(class, "alloc"), "init")
-  if existing == C_NULL
-    ccall(:objc_msgSend, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}), app, sel("setDelegate:"), delegate)
-  end
+  answer_quit!(delegate)
   # Register AFTER `[NSApp finishLaunching]` so AppKit's default 'aevt'/'quit' handler
   # (which replies -128 when applicationShouldTerminate: returns NSTerminateCancel) does not override it.
   ccall(:objc_msgSend, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}, UInt32, UInt32),
@@ -629,6 +654,7 @@ end
 function show!(w::AbstractWindow)
   s = resolve()
   s === nothing && error("Native macOS MiniFB backend unavailable")
+  answer_quit!()   # GLFW can have started since MiniFB loaded
   x = round(Int, flt(w.position[1]))
   y = round(Int, flt(w.position[2]))
   width = round(Int, flt(w.size[1]))
