@@ -321,6 +321,8 @@ const drawn = Dict{UInt,Float64}()
 const took = Dict{UInt,Float64}()
 "The windows whose newest size has no frame yet, by `objectid`. `draw_now!` skipped it."
 const behind = Set{UInt}()
+"The windows whose last frame is drawn, but macOS couldn't show it, by `objectid`."
+const unshown = Set{UInt}()
 "The windows that the loop draws only because their `wake` time has passed, by `objectid`."
 const timed = Set{UInt}()
 "True while the loop runs."
@@ -454,6 +456,7 @@ function __init__()
   empty!(drawn)
   empty!(took)
   empty!(behind)
+  empty!(unshown)
   empty!(timed)
   empty!(focus_callbacks)
   empty!(closing_callbacks)
@@ -473,7 +476,7 @@ export int, flt, unpack, Keys, KeyEvent, KeyPress, KeyRelease, MouseMove, Typed,
        frame, onkey, ontype, onmouse, onmouseleave, onscroll, onpinch, onfiledrop,
        onopen, onclose, onclosing, onfocus, onresize, onreposition, onbuffer_resize, drop_gpu!,
        focus_callbacks, closing_callbacks, on_focus!, on_closing!, clear_window_callbacks!, fire_focus!, allow_close,
-       use_metal, metal_windows, is_metal_window, windows, waiting, stale, drawn, took, behind, timed,
+       use_metal, metal_windows, is_metal_window, windows, waiting, stale, drawn, took, behind, unshown, timed,
        looping, ending, idle, woken, queued, MOST_REST, stale!, on_time, overdue, to_draw,
        release!, over_window, mouse_left!, win_scale, logical_pos, initial_pos, sync_position!, sync_size!,
        default_screen_fn, cursor_standard_fn, cursor_custom_fn,

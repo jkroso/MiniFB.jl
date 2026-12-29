@@ -108,7 +108,9 @@ struct MacWindow {
   double ime_h = 0.0;
   double cursor_x = 0.0;
   double cursor_y = 0.0;
-  bool cursor_locked = false;
+  bool lock_wanted = false;    // the app asked for the lock
+  bool cursor_locked = false;  // the pointer is hidden and held, which only the window with the keyboard can do
+  bool skip_move = false;      // grab_cursor moved the pointer, and the next move of the mouse can include that
   bool in_live_resize = false;
 };
 
@@ -257,13 +259,22 @@ NSPoint window_content_top_left(NSWindow *window) {
                      primary_screen_height() - (content.origin.y + content.size.height));
 }
 
-void unlock_cursor(MacWindow *mw) {
+// Lets the pointer go, but remembers that the app wants it locked.
+void release_cursor(MacWindow *mw) {
   if (!mw || !mw->cursor_locked) return;
   mw->cursor_locked = false;
+  mw->skip_move = false;
   CGAssociateMouseAndMouseCursorPosition(true);
   [NSCursor unhide];
 }
 
+void unlock_cursor(MacWindow *mw) {
+  if (!mw) return;
+  mw->lock_wanted = false;
+  release_cursor(mw);
+}
+
+void grab_cursor(MacWindow *mw);
 void push_resize_event(MacWindow *mw);
 void push_move_event(MacWindow *mw);
 void stop_display_link();
@@ -380,8 +391,11 @@ void start_display_link();
 - (void)updateCursorPosFromEvent:(NSEvent *)event {
   if (!_macWindow) return;
   if (_macWindow->cursor_locked) {
-    _macWindow->cursor_x += [event deltaX];
-    _macWindow->cursor_y += [event deltaY];
+    if (!_macWindow->skip_move) {
+      _macWindow->cursor_x += [event deltaX];
+      _macWindow->cursor_y += [event deltaY];
+    }
+    _macWindow->skip_move = false;
   } else {
     NSPoint pt = [self convertPoint:[event locationInWindow] fromView:nil];
     _macWindow->cursor_x = pt.x;
@@ -391,6 +405,8 @@ void start_display_link();
 
 - (void)emitMouseMove:(NSEvent *)event {
   if (!_macWindow) return;
+  // The pointer passes over a window that waits for its lock. That isn't a move of its locked mouse.
+  if (_macWindow->lock_wanted && !_macWindow->cursor_locked) return;
   [self updateCursorPosFromEvent:event];
   MacEvent evt{};
   evt.kind = MAC_EVT_MOUSE_MOVE;
@@ -403,7 +419,7 @@ void start_display_link();
 
 - (void)emitMouseButton:(int32_t)button pressed:(bool)pressed event:(NSEvent *)event {
   if (!_macWindow) return;
-  if (!_macWindow->cursor_locked) {
+  if (!_macWindow->lock_wanted) {
     NSPoint pt = [self convertPoint:[event locationInWindow] fromView:nil];
     _macWindow->cursor_x = pt.x;
     _macWindow->cursor_y = self.bounds.size.height - pt.y;
@@ -423,6 +439,8 @@ void start_display_link();
   if (_macWindow && _macWindow->cursor) {
     [_macWindow->cursor set];
   }
+  // A locked mouse doesn't enter the window. grab_cursor put the pointer there
+  if (_macWindow && _macWindow->lock_wanted) return;
   [self emitMouseMove:event];
 }
 
@@ -807,6 +825,7 @@ void start_display_link();
   (void)notification;
   if (!_macWindow) return;
   MacEvent evt{};
+  grab_cursor(_macWindow);
   evt.kind = MAC_EVT_FOCUS;
   evt.window = _macWindow;
   evt.a = 1;
@@ -816,7 +835,7 @@ void start_display_link();
 - (void)windowDidResignKey:(NSNotification *)notification {
   (void)notification;
   if (!_macWindow) return;
-  unlock_cursor(_macWindow);
+  release_cursor(_macWindow);
   g_left_cmd.store(false, std::memory_order_relaxed);
   g_right_cmd.store(false, std::memory_order_relaxed);
   MacEvent evt{};
@@ -920,6 +939,24 @@ MacWindow *find_visible_window() {
     }
   }
   return nullptr;
+}
+
+// Hides and holds the pointer for a window that wants it locked, once it has the keyboard.
+// cursor_x and cursor_y stay as they are, so a 3D view doesn't turn when the user comes back.
+void grab_cursor(MacWindow *mw) {
+  if (!mw || !mw->lock_wanted || mw->cursor_locked || ![mw->window isKeyWindow]) return;
+  NSPoint winPt = [mw->window mouseLocationOutsideOfEventStream];
+  NSRect bounds = mw->view.bounds;
+  if (!NSPointInRect([mw->view convertPoint:winPt fromView:nil], bounds)) {
+    // Clicks go to whatever is under the hidden pointer, so it has to be over this window
+    NSPoint mid = [mw->view convertPoint:NSMakePoint(NSMidX(bounds), NSMidY(bounds)) toView:nil];
+    NSRect on_screen = [mw->window convertRectToScreen:NSMakeRect(mid.x, mid.y, 0.0, 0.0)];
+    mw->skip_move = true;
+    CGWarpMouseCursorPosition(CGPointMake(on_screen.origin.x, primary_screen_height() - on_screen.origin.y));
+  }
+  mw->cursor_locked = true;
+  CGAssociateMouseAndMouseCursorPosition(false);
+  [NSCursor hide];
 }
 
 // Makes this the active app, so its window gets the keyboard. macOS has a newer call,
@@ -1427,7 +1464,7 @@ extern "C" void minifb_macos_window_get_cursor_pos(MacWindow *mw, double *x, dou
       if (y) *y = 0.0;
       return;
     }
-    if (mw->cursor_locked) {
+    if (mw->lock_wanted) {
       if (x) *x = mw->cursor_x;
       if (y) *y = mw->cursor_y;
       return;
@@ -1444,7 +1481,7 @@ extern "C" void minifb_macos_window_set_cursor_pos(MacWindow *mw, double x, doub
     if (!mw || !mw->window || !mw->view) return;
     mw->cursor_x = x;
     mw->cursor_y = y;
-    if (mw->cursor_locked) return;
+    if (mw->lock_wanted) return;
     NSPoint viewPt = NSMakePoint(x, mw->view.bounds.size.height - y);
     NSPoint winPt = [mw->view convertPoint:viewPt toView:nil];
     NSRect screenRect = [mw->window convertRectToScreen:NSMakeRect(winPt.x, winPt.y, 0.0, 0.0)];
@@ -1457,7 +1494,7 @@ extern "C" void minifb_macos_window_set_cursor_pos(MacWindow *mw, double x, doub
 
 extern "C" void minifb_macos_window_lock_cursor(MacWindow *mw, bool locked) {
   @autoreleasepool {
-    if (!mw || mw->cursor_locked == locked) return;
+    if (!mw || mw->lock_wanted == locked) return;
     if (locked) {
       if (mw->window && mw->view) {
         NSPoint winPt = [mw->window mouseLocationOutsideOfEventStream];
@@ -1465,9 +1502,8 @@ extern "C" void minifb_macos_window_lock_cursor(MacWindow *mw, bool locked) {
         mw->cursor_x = viewPt.x;
         mw->cursor_y = mw->view.bounds.size.height - viewPt.y;
       }
-      mw->cursor_locked = true;
-      CGAssociateMouseAndMouseCursorPosition(false);
-      [NSCursor hide];
+      mw->lock_wanted = true;
+      grab_cursor(mw);
     } else {
       unlock_cursor(mw);
     }

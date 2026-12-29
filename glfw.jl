@@ -412,6 +412,7 @@ function show!(w::AbstractWindow)
 
   GLFW.SetCursorEnterCallback(window, (_, entered) -> entered || mouse_left!(w))
   GLFW.SetWindowFocusCallback(window, (_, front) -> begin
+    stale!(w)
     front || mouse_left!(w)
     fire_focus!(w, Bool(front))
   end)
@@ -485,6 +486,7 @@ upload(image::SkiaFrame) = begin
   false
 end
 
+"Draw window `w`. False means that its frame is drawn, but macOS couldn't show it."
 function redraw(w::AbstractWindow)
   if is_metal_window(w)
     mw = metal_windows[objectid(w)]
@@ -492,7 +494,7 @@ function redraw(w::AbstractWindow)
     image === nothing && return nothing
     fbw, fbh = framebuffer_size(w)
     (fbw <= 0 || fbh <= 0) && return nothing
-    if image isa Drawn
+    return if image isa Drawn
       MetalBridge.window_present(mw)
     elseif image isa SkiaFrame
       MetalBridge.window_resize(mw, fbw, fbh)
@@ -505,7 +507,6 @@ function redraw(w::AbstractWindow)
       pixels = image isa Matrix{RGBA{N0f8}} ? image : unpack.(image)
       MetalBridge.window_present_pixels(mw, pixels, w_img, h; is_bgra=false, by_column=true)
     end
-    return nothing
   end
   window, texture, shaderProgram, VAO, VBO, EBO = w.glfw
   GLFW.MakeContextCurrent(window)
@@ -549,6 +550,7 @@ function shut!(w::AbstractWindow)
   delete!(drawn, id)
   delete!(took, id)
   delete!(behind, id)
+  delete!(unshown, id)
   clear_window_callbacks!(w)
   invokelatest(onclose, w)
   nothing

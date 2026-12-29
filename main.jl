@@ -29,6 +29,7 @@ function __init__()
     active_backend[] = GLFWBackend
     active_backend_name[] = :glfw
   end
+  retrying[] = false
   active_backend[].init!()
   nothing
 end
@@ -65,6 +66,11 @@ clipboard(w::AbstractWindow) = backend().clipboard(w)
 clipboard() = backend().clipboard()
 clipboard!(w::AbstractWindow, text::AbstractString) = backend().clipboard!(w, text)
 clipboard!(text::AbstractString) = backend().clipboard!(text)
+"""
+Hide the pointer and hold it still, so that `cursor_pos(w)` says how far the
+mouse has gone, as a 3D view needs. The pointer is let go while another window
+has the keyboard, and it's locked again when `w` gets the keyboard back.
+"""
 lock_cursor!(w::AbstractWindow, locked::Bool) = backend().lock_cursor!(w, locked)
 set_cursor_pos!(w::AbstractWindow, x, y) = backend().set_cursor_pos!(w, x, y)
 cmd_sides(w::AbstractWindow) = backend().cmd_sides(w)
@@ -171,9 +177,45 @@ draw!(w::AbstractWindow) = begin
   id = objectid(w)
   start = drawn[id] = time()
   delete!(behind, id)
-  invokelatest(redraw, w)
+  shown = invokelatest(redraw, w)
   took[id] = time() - start
+  shown === true && delete!(unshown, id)
+  shown === false && (push!(unshown, id); show_later!(RETRY))
   nothing
+end
+
+"How many seconds MiniFB waits before it tries again to show a frame."
+const RETRY = 0.25
+"True while `show_again` is queued to run."
+const retrying = Ref(false)
+
+"True when the user can see some of window `w`."
+visible(w::AbstractWindow) =
+  ccall(:objc_msgSend, Culong, (Ptr{Cvoid}, Ptr{Cvoid}), native_handle(w),
+        ccall(:sel_registerName, Ptr{Cvoid}, (Cstring,), "occlusionState")) & 2 != 0
+
+"""
+Show each frame that macOS couldn't show before. The frame is still in the
+window's Metal surface, so nothing is drawn again. macOS can take a second to
+say no, so this rests as long as that took, and it doesn't ask for a window
+that's hidden.
+"""
+show_again(_) = begin
+  retrying[] = false
+  start = time()
+  for w in windows
+    id = objectid(w)
+    id in unshown && visible(w) && MetalBridge.window_present(metal_windows[id]) && delete!(unshown, id)
+  end
+  isempty(unshown) || show_later!(max(RETRY, time() - start))
+  nothing
+end
+
+"Ask macOS to run `show_again` in `seconds`."
+show_later!(seconds) = begin
+  retrying[] && return nothing
+  retrying[] = true
+  run_later(@cfunction(show_again, Cvoid, (Ptr{Cvoid},)), seconds)
 end
 
 """
@@ -209,14 +251,18 @@ catch_up(_) = begin
   nothing
 end
 
-"Ask macOS to run `catch_up` in `seconds`, on this thread."
+"Ask macOS to run the C function `f` in `seconds`, on this thread."
+run_later(f, seconds) =
+  ccall(:dispatch_after_f, Cvoid, (UInt64, Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}),
+        ccall(:dispatch_time, UInt64, (UInt64, Int64), 0, round(Int64, seconds * 1e9)),
+        cglobal(:_dispatch_main_q), C_NULL, f)
+
+"Ask macOS to run `catch_up` in `seconds`."
 later!(seconds) = begin
   Sys.isapple() || return false
   queued[] && return true
   queued[] = true
-  when = ccall(:dispatch_time, UInt64, (UInt64, Int64), 0, round(Int64, seconds * 1e9))
-  ccall(:dispatch_after_f, Cvoid, (UInt64, Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}),
-        when, cglobal(:_dispatch_main_q), C_NULL, @cfunction(catch_up, Cvoid, (Ptr{Cvoid},)))
+  run_later(@cfunction(catch_up, Cvoid, (Ptr{Cvoid},)), seconds)
   true
 end
 

@@ -175,7 +175,11 @@ if Sys.isapple() && backend_name() === :macos
       @test pw.keys == Keys.mouse_left
       @test length(pw.log) == 2
       @test any(e -> e[2] isa KeyRelease{Keys.n}, pw.log) && any(e -> e[2] isa KeyRelease{Keys.cmd}, pw.log)
+      # A window that gets the keyboard is drawn again, so what it shows for that can change
+      delete!(MiniFB.stale, objectid(pw))
       MacOS.dispatch_event!(MacOS.MacEvent(MacOS.MAC_EVT_FOCUS, UInt32(0), pw.handle, Int32(1), Int32(0), 0.0, 0.0), "")
+      @test objectid(pw) in MiniFB.stale
+      delete!(MiniFB.stale, objectid(pw))
       @test pw.keys == Keys.mouse_left && length(pw.log) == 2
       pw.keys = Keys(0)
 

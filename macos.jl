@@ -645,6 +645,7 @@ function show!(w::AbstractWindow)
   w
 end
 
+"Draw window `w`. False means that its frame is drawn, but macOS couldn't show it."
 function redraw(w::AbstractWindow)
   mw = get(metal_windows, objectid(w), C_NULL)
   mw == C_NULL && return nothing
@@ -665,7 +666,6 @@ function redraw(w::AbstractWindow)
     pixels = image isa Matrix{RGBA{N0f8}} ? image : unpack.(image)
     MetalBridge.window_present_pixels(mw, pixels, w_img, h; is_bgra=false, by_column=true)
   end
-  nothing
 end
 
 function shut!(w::AbstractWindow)
@@ -689,6 +689,7 @@ function shut!(w::AbstractWindow)
   delete!(drawn, id)
   delete!(took, id)
   delete!(behind, id)
+  delete!(unshown, id)
   clear_window_callbacks!(w)
   invokelatest(onclose, w)
   nothing
@@ -870,6 +871,7 @@ function dispatch_event!(evt::MacEvent, text::String)
     lw, lh = get_size(w.handle)
     sync_size!(w, Vec2{px}(px(lw), px(lh)))
   elseif kind == MAC_EVT_FOCUS
+    stale!(w)
     front = evt.a != 0
     front || mouse_left!(w)
     fire_focus!(w, front)
