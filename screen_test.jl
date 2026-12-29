@@ -3,9 +3,10 @@
 # screen when it closes, though the program handles no more events.
 #
 # It brings Finder to the front, opens a small window for a few seconds, and then
-# brings back the app that was in front. Run it in Ladder's folder, once for each
-# kind of window: `KIP_FROZEN=1 julia -O0 --project=. ../MiniFB.jl/screen_test.jl`,
-# and the same with `MINIFB_BACKEND=glfw` in front.
+# brings back the app that was in front. Then it opens five more, one after the
+# other. Run it in Ladder's folder, once for each kind of window:
+# `KIP_FROZEN=1 julia -O0 --project=. ../MiniFB.jl/screen_test.jl`, and the same
+# with `MINIFB_BACKEND=glfw` in front.
 @use Test: @test, @testset
 @use "./main" => MiniFB
 @use "./main" Window front!
@@ -55,8 +56,11 @@ back(_) = (note(); foreach(close, MiniFB.windows); MiniFB.wake!(); nothing)
 covered(_) = (note(); front!(MiniFB.windows[1]); after(@cfunction(back, Cvoid, (Ptr{Cvoid},)), 0.8); nothing)
 opened(_) = (note(); run(`open -b com.apple.finder`, wait=false); after(@cfunction(covered, Cvoid, (Ptr{Cvoid},)), 1); nothing)
 
+shut(_) = (foreach(close, MiniFB.windows); MiniFB.wake!(); nothing)
+
 MiniFB.frame(::Window) = fill(RGBA{N0f8}(0.8, 0.5, 0.2, 1), 100, 200)
-MiniFB.onopen(w::Window) = after(@cfunction(opened, Cvoid, (Ptr{Cvoid},)), 0.8)
+MiniFB.onopen(w::Window) =
+  w.title == "brief" ? after(@cfunction(shut, Cvoid, (Ptr{Cvoid},)), 0.3) : after(@cfunction(opened, Cvoid, (Ptr{Cvoid},)), 0.8)
 
 Sys.isapple() && @testset "a window comes to the front, and goes when it closes ($(MiniFB.backend_name()))" begin
   before = app_in_front()
@@ -70,5 +74,14 @@ Sys.isapple() && @testset "a window comes to the front, and goes when it closes 
     @test solidity() < 0.05
   finally
     isempty(before) || bring(before)
+  end
+end
+
+# The first window that a program closes can go when a later one doesn't
+Sys.isapple() && @testset "each window goes when it closes ($(MiniFB.backend_name()))" begin
+  for _ in 1:5
+    open(Window(title="brief", size=Vec2{px}(200px, 100px), position=Vec2{px}(60px, 60px)))
+    Libc.systemsleep(0.5)
+    @test solidity() < 0.05
   end
 end
