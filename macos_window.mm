@@ -2,6 +2,7 @@
 // Compiled alongside metal_bridge.mm into libminifb_skia_metal.dylib.
 // Zero Julia callbacks during AppKit event dispatch: all events are pushed into
 // a mutex-protected queue drained safely by Julia after wait_events returns.
+#define GL_SILENCE_DEPRECATION
 #import <Foundation/Foundation.h>
 #import <AppKit/AppKit.h>
 #import <QuartzCore/CADisplayLink.h>
@@ -108,6 +109,7 @@ struct MacWindow {
   double ime_h = 0.0;
   double cursor_x = 0.0;
   double cursor_y = 0.0;
+  NSOpenGLContext *gl = nil;   // for a window that OpenGL draws, and nil for one that Metal draws
   bool lock_wanted = false;    // the app asked for the lock
   bool cursor_locked = false;  // the pointer is hidden and held, which only the window with the keyboard can do
   bool skip_move = false;      // grab_cursor moved the pointer, and the next move of the mouse can include that
@@ -796,6 +798,7 @@ void move_display_link();
 - (void)windowDidResize:(NSNotification *)notification {
   (void)notification;
   if (!_macWindow) return;
+  [_macWindow->gl update];
   push_resize_event(_macWindow);
   if (_macWindow->window && [_macWindow->window inLiveResize] && _macWindow->live_resize_cb) {
     _macWindow->live_resize_cb(_macWindow);
@@ -805,6 +808,7 @@ void move_display_link();
 - (void)windowDidMove:(NSNotification *)notification {
   (void)notification;
   if (!_macWindow) return;
+  [_macWindow->gl update];
   push_move_event(_macWindow);
 }
 
@@ -1319,6 +1323,11 @@ extern "C" void minifb_macos_window_destroy(MacWindow *mw) {
     if (need_dl_reattach) {
       stop_display_link();
     }
+    if (mw->gl) {
+      if ([NSOpenGLContext currentContext] == mw->gl) [NSOpenGLContext clearCurrentContext];
+      [mw->gl clearDrawable];
+      mw->gl = nil;
+    }
     if (mw->view) mw->view.macWindow = nullptr;
     if (mw->delegate) mw->delegate.macWindow = nullptr;
     if (mw->window) {
@@ -1339,6 +1348,46 @@ extern "C" void minifb_macos_window_destroy(MacWindow *mw) {
   // macOS only starts to fade the window out when the app next handles events. After the
   // last window closes, that might never happen.
   minifb_macos_poll_events();
+}
+
+// Gives the window an OpenGL context to draw with, and makes it the current one. It's the
+// same kind of context that GLFW makes: OpenGL 3.3 or later, with a stencil for Skia.
+extern "C" bool minifb_macos_window_gl_create(MacWindow *mw) {
+  @autoreleasepool {
+    if (!mw || !mw->view || mw->gl) return false;
+    const NSOpenGLPixelFormatAttribute attributes[] = {
+        NSOpenGLPFAAccelerated, NSOpenGLPFAClosestPolicy, NSOpenGLPFADoubleBuffer,
+        NSOpenGLPFAOpenGLProfile, NSOpenGLProfileVersion4_1Core,
+        NSOpenGLPFAColorSize, 24, NSOpenGLPFAAlphaSize, 8,
+        NSOpenGLPFADepthSize, 24, NSOpenGLPFAStencilSize, 8, 0};
+    NSOpenGLPixelFormat *format = [[NSOpenGLPixelFormat alloc] initWithAttributes:attributes];
+    if (!format) return false;
+    NSOpenGLContext *gl = [[NSOpenGLContext alloc] initWithFormat:format shareContext:nil];
+    if (!gl) return false;
+    const GLint one = 1;
+    [gl setValues:&one forParameter:NSOpenGLContextParameterSwapInterval];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    [mw->view setWantsBestResolutionOpenGLSurface:YES];
+    [gl setView:mw->view];
+#pragma clang diagnostic pop
+    [gl makeCurrentContext];
+    mw->gl = gl;
+    return true;
+  }
+}
+
+extern "C" void minifb_macos_window_gl_make_current(MacWindow *mw) {
+  @autoreleasepool {
+    if (mw) [mw->gl makeCurrentContext];
+  }
+}
+
+// Shows what OpenGL has drawn since the last time.
+extern "C" void minifb_macos_window_gl_show(MacWindow *mw) {
+  @autoreleasepool {
+    if (mw) [mw->gl flushBuffer];
+  }
 }
 
 extern "C" void *minifb_macos_window_nswindow(MacWindow *mw) {

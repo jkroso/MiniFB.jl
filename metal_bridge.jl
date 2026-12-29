@@ -100,6 +100,9 @@ end
 source_id(dir=@__DIR__) =
   bytes2hex(sha256(join([string(SKIA_VERSION); (read(joinpath(dir, file), String) for file in SOURCES)...], '\0')))[1:16]
 
+"False in a built app that runs on another Mac, where there's no source code to build the library from"
+has_sources(dir=@__DIR__) = all(file -> isfile(joinpath(dir, file)), SOURCES)
+
 """
 Where `build_metal.jl` puts the library for this version of MiniFB. Each version
 has a folder of its own, so MiniFB never loads a library that was built from
@@ -110,11 +113,14 @@ built_library() = begin
   built[]
 end
 
-function library()
+"""
+The library that MiniFB loads. A built app has it in its own `MacOS` folder. A
+Julia system image can have Skia in it too, only to start faster. It has no such
+folder, so it uses the same library as when there's no image.
+"""
+function library(; bundled=Base.in_sysimage(Base.PkgId(Skia)) ? normpath(Sys.BINDIR, "../MacOS", LIBRARY) : nothing)
   Sys.isapple() || return nothing
-  if Base.in_sysimage(Base.PkgId(Skia))
-    return normpath(Sys.BINDIR, "../MacOS", LIBRARY)
-  end
+  bundled !== nothing && (isfile(bundled) || !has_sources()) && return bundled
   Base.pkgversion(Skia.Skia_jll) == SKIA_VERSION || return nothing
   env = get(ENV, "MINIFB_METAL_LIB", "")
   isempty(env) ? built_library() : env

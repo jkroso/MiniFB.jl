@@ -190,6 +190,10 @@ const default_cursor = Ref{Cursor}()
   screen::Screen=Screen()
   focus::Any=nothing
   ui::Any=nothing
+  # Set this before the window opens if its `frame` makes its own OpenGL calls.
+  # The window's OpenGL context is then the current one in `onopen` and `frame`,
+  # and `frame` returns `Drawn()`. Without it, a Mac window is drawn with Metal.
+  opengl::Bool=false
 end
 
 "If your app only has one kind of window then you may as well just use this type."

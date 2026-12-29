@@ -106,6 +106,19 @@ if Sys.isapple()
     end
 
     # Each version of the native code has a library of its own, so an old one is never loaded
+    # A built app uses its own library, whatever the settings say. A system image with Skia in
+    # it doesn't come with one, so it uses the same library as when there's no image.
+    mktempdir() do dir
+      app = joinpath(dir, MB.LIBRARY)
+      @test MB.library(bundled=app) == MB.library()
+      withenv("MINIFB_METAL_LIB" => "/nowhere/$(MB.LIBRARY)") do
+        @test MB.library(bundled=app) == "/nowhere/$(MB.LIBRARY)"
+        touch(app)
+        @test MB.library(bundled=app) == app
+      end
+    end
+    @test !MB.has_sources("/nowhere")   # a built app on another Mac
+
     @test basename(dirname(MB.built_library())) == MB.source_id()
     mktempdir() do dir
       foreach(file -> cp(joinpath(@__DIR__, file), joinpath(dir, file)), MB.SOURCES)
@@ -373,6 +386,13 @@ if Sys.isapple()
       @test MB.window_read_pixel(mw, 8, 9) == (240, 240, 10, 255)
       @test MB.window_read_pixel(mw, 14, 2) == (220, 40, 200, 255)
       @test MB.window_read_pixel(mw, 14, 9) == (40, 210, 220, 255)
+
+      # Each pixel of a matrix lands in its own place, and it's read before the call returns
+      mat = [rgba_px(x * 15, y * 20, (x * y) % 256, 255) for y in 1:12, x in 1:16]
+      want = [(x * 15, y * 20, (x * y) % 256, 255) for y in 1:12, x in 1:16]
+      @test MB.window_present_pixels(mw, mat, 16, 12; is_bgra=false, by_column=true)
+      fill!(mat, 0)
+      @test [MB.window_read_pixel(mw, x - 1, y - 1) for y in 1:12, x in 1:16] == want
 
       # An opaque window shows a see-through RGBA colour as it is, not darker, whether or not it's scaled
       for (w, h) in ((16, 12), (3, 2)), alpha in (0, 128)

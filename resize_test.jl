@@ -5,9 +5,10 @@
 # The test changes a window's size from a function that macOS runs on the
 # main thread while the loop waits, which is where a drag changes it.
 #
-# It opens three real windows, one after the other, for about a second each.
-# They don't take the keyboard. Run it with `julia --project=. resize_test.jl`.
-@use Test: @test, @testset
+# It opens three real windows, one after the other, for about a second each. If
+# some input wakes one of the last two too early, it opens that one again, since
+# the loop draws a window for any input. Run it with `julia --project=. resize_test.jl`.
+@use Test: @test, @test_skip, @testset
 @use "./main" => MiniFB
 @use "./main" Window
 @use "github.com/jkroso/Font.jl/units" px
@@ -28,15 +29,17 @@ were being drawn when it started, and when it started
 """
 const frames = []
 const depth = Ref(0)
-const deadline = time() + 20
+const deadline = Ref(time() + 20)
 
 const a = Window(title="resize test", size=Vec2{px}(300px, 200px), position=Vec2{px}(60px, 60px))
-const b = Window(title="slow resize test", size=Vec2{px}(300px, 200px), position=Vec2{px}(60px, 60px))
-const c = Window(title="slower resize test", size=Vec2{px}(300px, 200px), position=Vec2{px}(60px, 60px))
+const b = Window(title="slow resize test", position=Vec2{px}(60px, 60px))
+const c = Window(title="slower resize test", position=Vec2{px}(60px, 60px))
 "How many seconds a frame of `b` or `c` takes, once `squeeze!` makes it slow. `c` is slower than `MiniFB.MOST_REST`."
 const SLOW = IdDict{Window,Float64}(b => 0.06, c => 0.3)
 "The windows that `squeeze!` made slow"
 const slowed = Base.IdSet{Window}()
+"The windows that the loop drew at their last size, because of some input, before the catch-up could"
+const disturbed = Base.IdSet{Window}()
 
 MiniFB.frame(w::Window) = begin
   depth[] += 1
@@ -50,10 +53,15 @@ MiniFB.frame(w::Window) = begin
       now == (400, 260) && close(w)
     else
       w in slowed && Libc.systemsleep(SLOW[w])
-      # Only the catch-up draws this size, since nothing wakes the loop
-      now == (380, 250) && (close(w); MiniFB.wake!())
+      # Only the catch-up draws this size, unless some input wakes the loop. The
+      # loop has taken the window off its list by now, and the catch-up hasn't.
+      if now == (380, 250)
+        objectid(w) in MiniFB.stale || push!(disturbed, w)
+        close(w)
+        MiniFB.wake!()
+      end
     end
-    time() > deadline && close(w)   # so a test that goes wrong doesn't wait for ever
+    time() > deadline[] && close(w)   # so a test that goes wrong doesn't wait for ever
     fill!(w.buffer, RGBA{N0f8}(0.8, 0.5, 0.2, 1))
   finally
     depth[] -= 1
@@ -77,10 +85,30 @@ const squeezed = IdDict{Window,Tuple{Bool,Float64,Float64}}()
 const gave_up = Base.IdSet{Window}()
 
 give_up(_) = begin
-  for w in (b, c)
-    isopen(w) && (push!(gave_up, w); close(w))
+  for w in keys(squeezed)
+    # A window that opened again since then has more time
+    isopen(w) && time() - squeezed[w][3] > 4.9 && (push!(gave_up, w); close(w))
   end
   MiniFB.wake!()
+  nothing
+end
+
+msg(to, name) = ccall(:objc_msgSend, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}), to, ccall(:sel_registerName, Ptr{Cvoid}, (Cstring,), name))
+"The app that you were using when the test started"
+const yours = Sys.isapple() ? msg(msg(msg(ccall(:objc_getClass, Ptr{Cvoid}, (Cstring,), "NSWorkspace"), "sharedWorkspace"), "frontmostApplication"), "retain") : C_NULL
+
+"""
+Give the front back to the app that you were using, and leave the mouse to it.
+macOS then doesn't tell the test about your mouse and keyboard, which would wake
+the loop.
+"""
+step_back(_) = begin
+  for w in MiniFB.windows
+    ccall(:objc_msgSend, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}, Bool), MiniFB.native_handle(w),
+          ccall(:sel_registerName, Ptr{Cvoid}, (Cstring,), "setIgnoresMouseEvents:"), true)
+  end
+  yours == C_NULL || ccall(:objc_msgSend, Bool, (Ptr{Cvoid}, Ptr{Cvoid}, Culong), yours,
+                           ccall(:sel_registerName, Ptr{Cvoid}, (Cstring,), "activateWithOptions:"), 0)
   nothing
 end
 
@@ -98,16 +126,28 @@ squeeze_c(_) = squeeze!(c)
 
 # Each one waits until the window has rested longer than `MOST_REST`, so that
 # its first frame, which Julia compiles, doesn't make the next one skip
-MiniFB.onopen(w::Window) =
+MiniFB.onopen(w::Window) = begin
+  Sys.isapple() && w !== a && after(@cfunction(step_back, Cvoid, (Ptr{Cvoid},)), 0.05)
   after(w === a ? @cfunction(grow, Cvoid, (Ptr{Cvoid},)) :
         w === b ? @cfunction(squeeze_b, Cvoid, (Ptr{Cvoid},)) :
-                  @cfunction(squeeze_c, Cvoid, (Ptr{Cvoid},)), 0.3)
+                  @cfunction(squeeze_c, Cvoid, (Ptr{Cvoid},)), w === a ? 0.3 : 0.5)
+end
 
 a.wake = 0.5
 open(a)
 # `b` and `c` wait for as long as it takes, so only the catch-up can draw them
-open(b)
-open(c)
+for w in (b, c)
+  for try_ in 1:8
+    delete!(slowed, w)
+    delete!(disturbed, w)
+    filter!(f -> f[1] !== w, frames)
+    w.size = Vec2{px}(300px, 200px)
+    deadline[] = time() + 10
+    open(w)
+    w in disturbed || break
+    println("Some input woke \"$(w.title)\", so it opens again")
+  end
+end
 
 framesof(w) = filter(f -> f[1] === w, frames)
 
@@ -130,6 +170,7 @@ end
 end
 
 @testset "A window with slow frames skips a size, and draws it once it has rested" for w in (b, c)
+  w in disturbed && (@test_skip "the mouse and the keyboard were never still"; continue)
   drew_at_once, set, when = squeezed[w]
   @test !drew_at_once
   # The edge of the window moved without waiting for a frame

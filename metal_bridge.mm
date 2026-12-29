@@ -14,7 +14,6 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
-#include <vector>
 
 #include "include/core/SkAlphaType.h"
 #include "include/core/SkBlendMode.h"
@@ -23,6 +22,7 @@
 #include "include/core/SkColorType.h"
 #include "include/core/SkImage.h"
 #include "include/core/SkImageInfo.h"
+#include "include/core/SkMatrix.h"
 #include "include/core/SkPaint.h"
 #include "include/core/SkPixmap.h"
 #include "include/core/SkRect.h"
@@ -310,48 +310,40 @@ extern "C" bool minifb_metal_window_present_pixels(
   @autoreleasepool {
     if (!mw || !mw->retained || !pixels || src_w <= 0 || src_h <= 0) return false;
 
-    std::vector<uint32_t> transposed;
-    const void *row_pixels = pixels;
-    if (by_column) {
-      const auto *src = static_cast<const uint32_t *>(pixels);
-      transposed.resize(static_cast<size_t>(src_w) * static_cast<size_t>(src_h));
-      for (int y = 0; y < src_h; ++y) {
-        size_t row_off = static_cast<size_t>(y) * static_cast<size_t>(src_w);
-        for (int x = 0; x < src_w; ++x) {
-          transposed[row_off + static_cast<size_t>(x)] =
-              src[static_cast<size_t>(x) * static_cast<size_t>(src_h) + static_cast<size_t>(y)];
-        }
-      }
-      row_pixels = transposed.data();
-    }
-
     // An RGBA colour isn't multiplied by its alpha yet. An opaque window has nothing behind it
     // to show through, so it ignores the alpha, as OpenGL does. Otherwise the colour goes dark.
     SkColorType ct = is_bgra ? kBGRA_8888_SkColorType
                    : mw->layer.opaque ? kRGB_888x_SkColorType : kRGBA_8888_SkColorType;
     SkAlphaType at = is_bgra ? kPremul_SkAlphaType
                    : mw->layer.opaque ? kOpaque_SkAlphaType : kUnpremul_SkAlphaType;
-    auto src_info = SkImageInfo::Make(src_w, src_h, ct, at, SkColorSpace::MakeSRGB());
-    SkPixmap pixmap(src_info, row_pixels, static_cast<size_t>(src_w) * 4);
+    // Julia keeps a matrix column by column, so to Skia it's a picture that lies on its side.
+    // The graphics card turns it, since moving each pixel with the CPU is slow.
+    const int pic_w = by_column ? src_h : src_w;
+    const int pic_h = by_column ? src_w : src_h;
+    auto src_info = SkImageInfo::Make(pic_w, pic_h, ct, at, SkColorSpace::MakeSRGB());
+    SkPixmap pixmap(src_info, pixels, static_cast<size_t>(pic_w) * 4);
 
-    if (src_w == mw->width && src_h == mw->height) {
+    if (!by_column && src_w == mw->width && src_h == mw->height) {
       mw->retained->writePixels(pixmap, 0, 0);
     } else {
-      auto img = SkImages::RasterFromPixmapCopy(pixmap);
-      if (!img) return false;
+      auto *ctx = runtime().window_context();
+      auto img = SkImages::RasterFromPixmap(pixmap, nullptr, nullptr);
+      if (!ctx || !img) return false;
       SkPaint paint;
       paint.setBlendMode(SkBlendMode::kSrc);
       SkCanvas *canvas = mw->retained->getCanvas();
       canvas->save();
-      canvas->resetMatrix();
+      canvas->setMatrix(by_column ? SkMatrix::MakeAll(0, 1, 0, 1, 0, 0, 0, 0, 1) : SkMatrix::I());
       canvas->drawImageRect(
           img,
-          SkRect::MakeIWH(src_w, src_h),
-          SkRect::MakeIWH(mw->width, mw->height),
+          SkRect::MakeIWH(pic_w, pic_h),
+          by_column ? SkRect::MakeIWH(mw->height, mw->width) : SkRect::MakeIWH(mw->width, mw->height),
           SkSamplingOptions(SkFilterMode::kNearest),
           &paint,
           SkCanvas::kFast_SrcRectConstraint);
       canvas->restore();
+      // `img` doesn't copy the pixels, so Skia has to read them before the caller can change them
+      ctx->flush(mw->retained.get());
     }
 
     return minifb_metal_window_present(mw);

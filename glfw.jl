@@ -2,44 +2,14 @@
 # Used on Windows/Linux and when `MINIFB_BACKEND=glfw` is selected on macOS.
 @use "github.com/jkroso/Font.jl/units" px
 @use GeometryBasics: Vec2
-@use ModernGL...
+@use ModernGL: glViewport
 @use Colors: RGBA, N0f8
 @use GLFW...
 @use "./types"...
 @use "./metal_bridge" => MetalBridge
+@use "./gl" => GL
 
 want_metal() = Sys.isapple() && use_metal[] && MetalBridge.available()
-
-const vertexShaderSource = """
-#version 330 core
-layout (location = 0) in vec2 aPos;
-layout (location = 1) in vec2 aTexCoord;
-out vec2 TexCoord;
-void main() {
-    gl_Position = vec4(aPos, 0.0, 1.0);
-    TexCoord = vec2(aTexCoord.x, 1.0 - aTexCoord.y);
-}
-"""
-
-const fragmentShaderSource = """
-#version 330 core
-in vec2 TexCoord;
-out vec4 FragColor;
-uniform sampler2D texture1;
-uniform bool by_column;
-void main() {
-    FragColor = texture(texture1, by_column ? vec2(TexCoord.y, TexCoord.x) : TexCoord);
-}
-"""
-
-const vertices = Float32[
-  -1.0, -1.0,  0.0, 0.0,
-   1.0, -1.0,  1.0, 0.0,
-   1.0,  1.0,  1.0, 1.0,
-  -1.0,  1.0,  0.0, 1.0,
-]
-
-const indices = UInt32[0, 1, 2, 2, 3, 0]
 
 const keymap = Dict(
   GLFW.KEY_ENTER => Keys.enter,
@@ -313,7 +283,7 @@ function show!(w::AbstractWindow)
   width, height = round(Int, flt(w.size[1]) * sx), round(Int, flt(w.size[2]) * sy)
   metal = false
   window = nothing
-  if want_metal()
+  if want_metal() && !w.opengl
     GLFW.WindowHint(GLFW.CLIENT_API, GLFW.NO_API)
     window = try
       srgb!(GLFW.CreateWindow(width, height, w.title))
@@ -349,50 +319,7 @@ function show!(w::AbstractWindow)
     glViewport(0, 0, GLFW.GetFramebufferSize(window)...)
     GLFW.ShowWindow(window)
 
-    vertexShader = glCreateShader(GL_VERTEX_SHADER)
-    glShaderSource(vertexShader, 1, [vertexShaderSource], C_NULL)
-    glCompileShader(vertexShader)
-
-    fragmentShader = glCreateShader(GL_FRAGMENT_SHADER)
-    glShaderSource(fragmentShader, 1, [fragmentShaderSource], C_NULL)
-    glCompileShader(fragmentShader)
-
-    shaderProgram = glCreateProgram()
-    glAttachShader(shaderProgram, vertexShader)
-    glAttachShader(shaderProgram, fragmentShader)
-    glLinkProgram(shaderProgram)
-    glDeleteShader(vertexShader)
-    glDeleteShader(fragmentShader)
-
-    VAO = Ref{GLuint}(0)
-    glGenVertexArrays(1, VAO)
-    glBindVertexArray(VAO[])
-
-    VBO = Ref{GLuint}(0)
-    glGenBuffers(1, VBO)
-    glBindBuffer(GL_ARRAY_BUFFER, VBO[])
-    glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_STATIC_DRAW)
-
-    EBO = Ref{GLuint}(0)
-    glGenBuffers(1, EBO)
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, EBO[])
-    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STATIC_DRAW)
-
-    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(Float32), C_NULL)
-    glEnableVertexAttribArray(0)
-    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(Float32), Ptr{Cvoid}(2 * sizeof(Float32)))
-    glEnableVertexAttribArray(1)
-    glBindVertexArray(0)
-
-    texture = Ref{GLuint}(0)
-    glGenTextures(1, texture)
-    glBindTexture(GL_TEXTURE_2D, texture[])
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST)
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST)
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
-
-    w.glfw = Any[window, texture, shaderProgram, VAO, VBO, EBO]
+    w.glfw = Any[window, GL.painter()...]
   end
 
   GLFW.SetFramebufferSizeCallback(window, function(_, width, height)
@@ -473,19 +400,6 @@ function show!(w::AbstractWindow)
   w
 end
 
-upload(image) = begin
-  y, x = size(image)
-  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, y, x, 0, GL_RGBA, GL_UNSIGNED_BYTE, unpack(image))
-  true
-end
-
-upload(image::SkiaFrame) = begin
-  height, width = size(image)
-  pixels = parent(parent(parent(image)))::Vector{UInt32}
-  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_BGRA, GL_UNSIGNED_BYTE, pixels)
-  false
-end
-
 "Draw window `w`. False means that its frame is drawn, but macOS couldn't show it."
 function redraw(w::AbstractWindow)
   if is_metal_window(w)
@@ -508,19 +422,11 @@ function redraw(w::AbstractWindow)
       MetalBridge.window_present_pixels(mw, pixels, w_img, h; is_bgra=false, by_column=true)
     end
   end
-  window, texture, shaderProgram, VAO, VBO, EBO = w.glfw
+  window, painter... = w.glfw
   GLFW.MakeContextCurrent(window)
   glViewport(0, 0, GLFW.GetFramebufferSize(window)...)
   image = invokelatest(frame, w)
-  if image !== nothing && !(image isa Drawn)
-    glDisable(GL_SCISSOR_TEST); glDisable(GL_STENCIL_TEST); glDisable(GL_BLEND)
-    glBindTexture(GL_TEXTURE_2D, texture[])
-    by_column = upload(image)
-    glUseProgram(shaderProgram)
-    glUniform1i(glGetUniformLocation(shaderProgram, "by_column"), by_column)
-    glBindVertexArray(VAO[])
-    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, C_NULL)
-  end
+  image === nothing || image isa Drawn || GL.paint(painter, image)
   GLFW.SwapBuffers(window)
   nothing
 end
@@ -534,13 +440,9 @@ function shut!(w::AbstractWindow)
     MetalBridge.window_destroy(mw)
     GLFW.DestroyWindow(window)
   elseif !isempty(w.glfw)
-    window, texture, shaderProgram, VAO, VBO, EBO = w.glfw
+    window, painter... = w.glfw
     GLFW.MakeContextCurrent(window)
-    glDeleteTextures(1, [texture[]])
-    glDeleteVertexArrays(1, [VAO[]])
-    glDeleteBuffers(1, [VBO[]])
-    glDeleteBuffers(1, [EBO[]])
-    glDeleteProgram(shaderProgram)
+    GL.free(painter)
     invokelatest(drop_gpu!, w)
     GLFW.DestroyWindow(window)
   end

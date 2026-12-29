@@ -1,12 +1,14 @@
 # Native macOS AppKit + Metal backend for MiniFB.jl.
 # Backed by `macos_window.mm` + `metal_bridge.mm` inside `libminifb_skia_metal.dylib`.
-# ZERO GLFW or ModernGL imports.
+# No GLFW, and OpenGL only for a window that was made with `opengl=true`.
 @use Libdl
 @use "github.com/jkroso/Font.jl/units" px
 @use GeometryBasics: Vec2
 @use Colors: RGBA, N0f8
 @use "./types"...
 @use "./metal_bridge" => MetalBridge
+@use "./gl" => GL
+@use ModernGL: glViewport
 
 # --- Plain-C ABI types (must match macos_window.mm byte-for-byte) ------------
 
@@ -67,6 +69,9 @@ struct MacSymbols
   window_show::Ptr{Cvoid}
   window_destroy::Ptr{Cvoid}
   window_nswindow::Ptr{Cvoid}
+  window_gl_create::Ptr{Cvoid}
+  window_gl_make_current::Ptr{Cvoid}
+  window_gl_show::Ptr{Cvoid}
   window_set_title::Ptr{Cvoid}
   window_set_pos::Ptr{Cvoid}
   window_get_pos::Ptr{Cvoid}
@@ -109,6 +114,9 @@ const MAC_SYMBOL_NAMES = (
   :minifb_macos_window_show,
   :minifb_macos_window_destroy,
   :minifb_macos_window_nswindow,
+  :minifb_macos_window_gl_create,
+  :minifb_macos_window_gl_make_current,
+  :minifb_macos_window_gl_show,
   :minifb_macos_window_set_title,
   :minifb_macos_window_set_pos,
   :minifb_macos_window_get_pos,
@@ -595,6 +603,27 @@ trigger_live_resize!(w::AbstractWindow, width::Integer, height::Integer) = begin
   nothing
 end
 
+# --- Windows that OpenGL draws -----------------------------------------------
+
+"What `gl.jl` shows pixels with, for each open window that was made with `opengl=true`, by `objectid`"
+const painters = Dict{UInt,Any}()
+
+"Make the window's OpenGL context the current one. A window that Metal draws has none."
+make_context_current(w::AbstractWindow) = begin
+  s = resolve()
+  s === nothing || !haskey(painters, objectid(w)) || ccall(s.window_gl_make_current, Cvoid, (Ptr{Cvoid},), w.handle)
+  nothing
+end
+
+redraw_gl(w::AbstractWindow) = begin
+  make_context_current(w)
+  glViewport(0, 0, framebuffer_size(w)...)
+  image = invokelatest(frame, w)
+  image === nothing || image isa Drawn || GL.paint(painters[objectid(w)], image)
+  ccall(resolve().window_gl_show, Cvoid, (Ptr{Cvoid},), w.handle)
+  nothing
+end
+
 # --- Window lifecycle --------------------------------------------------------
 
 function show!(w::AbstractWindow)
@@ -611,15 +640,24 @@ function show!(w::AbstractWindow)
 
   nswin = ccall(s.window_nswindow, Ptr{Cvoid}, (Ptr{Cvoid},), mac_win)
   fbw, fbh = get_fb_size(mac_win)
-  mw = MetalBridge.window_create(nswin, fbw, fbh)
-  if mw == C_NULL
-    ccall(s.window_destroy, Cvoid, (Ptr{Cvoid},), mac_win)
-    error("MetalBridge.window_create failed for native macOS window")
+  if w.opengl
+    if !ccall(s.window_gl_create, Bool, (Ptr{Cvoid},), mac_win)
+      ccall(s.window_destroy, Cvoid, (Ptr{Cvoid},), mac_win)
+      error("macOS couldn't make an OpenGL context for the window")
+    end
+    painters[objectid(w)] = GL.painter()
+    glViewport(0, 0, fbw, fbh)
+  else
+    mw = MetalBridge.window_create(nswin, fbw, fbh)
+    if mw == C_NULL
+      ccall(s.window_destroy, Cvoid, (Ptr{Cvoid},), mac_win)
+      error("MetalBridge.window_create failed for native macOS window")
+    end
+    metal_windows[objectid(w)] = mw
   end
 
   setfield!(w, :handle, mac_win)
   handle_to_window[mac_win] = w
-  metal_windows[objectid(w)] = mw
   delete!(closing_windows, objectid(w))
 
   ccall(s.window_set_live_resize_cb, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}),
@@ -647,6 +685,7 @@ end
 
 "Draw window `w`. False means that its frame is drawn, but macOS couldn't show it."
 function redraw(w::AbstractWindow)
+  haskey(painters, objectid(w)) && return redraw_gl(w)
   mw = get(metal_windows, objectid(w), C_NULL)
   mw == C_NULL && return nothing
   image = invokelatest(frame, w)
@@ -676,6 +715,9 @@ function shut!(w::AbstractWindow)
     s === nothing || ccall(s.window_set_live_resize_cb, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}), mac_win, C_NULL)
     delete!(handle_to_window, mac_win)
   end
+  make_context_current(w)
+  painter = pop!(painters, id, nothing)
+  painter === nothing || GL.free(painter)
   invokelatest(drop_gpu!, w)
   mw = pop!(metal_windows, id, C_NULL)
   mw == C_NULL || MetalBridge.window_destroy(mw)
@@ -1014,8 +1056,6 @@ set_opaque!(w::AbstractWindow, opaque::Bool) = begin
   MetalBridge.window_set_opaque!(mw, opaque)
   true
 end
-
-make_context_current(::AbstractWindow) = nothing
 
 register_drag_types!(w::AbstractWindow, types::AbstractVector{<:AbstractString}) = begin
   s = resolve()
