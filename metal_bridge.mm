@@ -325,8 +325,12 @@ extern "C" bool minifb_metal_window_present_pixels(
       row_pixels = transposed.data();
     }
 
-    SkColorType ct = is_bgra ? kBGRA_8888_SkColorType : kRGBA_8888_SkColorType;
-    SkAlphaType at = is_bgra ? kPremul_SkAlphaType : kUnpremul_SkAlphaType;
+    // An RGBA colour isn't multiplied by its alpha yet. An opaque window has nothing behind it
+    // to show through, so it ignores the alpha, as OpenGL does. Otherwise the colour goes dark.
+    SkColorType ct = is_bgra ? kBGRA_8888_SkColorType
+                   : mw->layer.opaque ? kRGB_888x_SkColorType : kRGBA_8888_SkColorType;
+    SkAlphaType at = is_bgra ? kPremul_SkAlphaType
+                   : mw->layer.opaque ? kOpaque_SkAlphaType : kUnpremul_SkAlphaType;
     auto src_info = SkImageInfo::Make(src_w, src_h, ct, at, SkColorSpace::MakeSRGB());
     SkPixmap pixmap(src_info, row_pixels, static_cast<size_t>(src_w) * 4);
 

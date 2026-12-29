@@ -279,6 +279,7 @@ void push_resize_event(MacWindow *mw);
 void push_move_event(MacWindow *mw);
 void stop_display_link();
 void start_display_link();
+void move_display_link();
 
 }  // namespace
 
@@ -845,6 +846,11 @@ void start_display_link();
   push_event(evt);
 }
 
+- (void)windowDidChangeOcclusionState:(NSNotification *)notification {
+  (void)notification;
+  move_display_link();
+}
+
 - (void)windowDidMiniaturize:(NSNotification *)notification {
   (void)notification;
   if (!_macWindow) return;
@@ -932,13 +938,28 @@ void stop_display_link() {
 #pragma clang diagnostic pop
 }
 
+// True when the user can see some of the window. macOS stops a window's CADisplayLink while they can't.
+bool is_seen(MacWindow *mw) {
+  return ([mw->window occlusionState] & NSWindowOcclusionStateVisible) != 0;
+}
+
+// The window to take the animation's clock from: one that the user can see, if there is one.
 MacWindow *find_visible_window() {
+  MacWindow *open = nullptr;
   for (MacWindow *mw : g_windows) {
-    if (mw && mw->window && mw->view && [mw->window isVisible]) {
-      return mw;
-    }
+    if (!mw || !mw->window || !mw->view || ![mw->window isVisible]) continue;
+    if (is_seen(mw)) return mw;
+    if (!open) open = mw;
   }
-  return nullptr;
+  return open;
+}
+
+// Moves the animation's clock to a window that the user can see, once its own window is hidden.
+void move_display_link() {
+  if (!g_ca_display_link || !g_animating.load(std::memory_order_relaxed)) return;
+  if (g_dl_window && is_seen(g_dl_window)) return;
+  MacWindow *mw = find_visible_window();
+  if (mw && mw != g_dl_window) start_display_link();
 }
 
 // Hides and holds the pointer for a window that wants it locked, once it has the keyboard.
@@ -1114,8 +1135,11 @@ extern "C" void minifb_macos_terminate() {
 
 extern "C" void minifb_macos_wait_events(double timeout_sec) {
   @autoreleasepool {
-    if (has_queued_events()) return;
     if (!NSApp) return;
+    // Don't wait when something is queued already, but still ask macOS for input. The clock
+    // of macOS 12 and 13 queues a tick from its own thread during each slow frame, so
+    // without this a slow animation would never hear the mouse or the keyboard.
+    if (has_queued_events()) timeout_sec = 0.0;
     NSDate *until = nil;
     if (std::isnan(timeout_sec) || timeout_sec == 0.0) {
       until = [NSDate distantPast];

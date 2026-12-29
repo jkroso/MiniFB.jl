@@ -407,6 +407,36 @@ if Sys.isapple()
     end
   end
 
+  @testset "wait_events takes input from macOS even when an event is queued already" begin
+    # On macOS 12 and 13, the animation's clock queues a tick from its own thread while a
+    # slow frame is drawn. Here a new size for the window is what's queued.
+    mw = ccall(fn_win_create, Ptr{Cvoid}, (Cint, Cint, Cint, Cint, Cstring, Bool),
+               Cint(160), Cint(160), Cint(200), Cint(150), "queued event test", true)
+    try
+      ccall(fn_poll_events, Cvoid, ())
+      drain_events()
+      ccall(fn_win_set_size, Cvoid, (Ptr{Cvoid}, Cint, Cint), mw, Cint(220), Cint(170))
+      nswin = ccall(fn_win_nswindow, Ptr{Cvoid}, (Ptr{Cvoid},), mw)
+      app = ccall(:objc_msgSend, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}), objc_class("NSApplication"), sel("sharedApplication"))
+      win_num = ccall(:objc_msgSend, Clong, (Ptr{Cvoid}, Ptr{Cvoid}), nswin, sel("windowNumber"))
+      # NSEventTypeMouseMoved = 5
+      ev = ccall(:objc_msgSend, Ptr{Cvoid},
+        (Ptr{Cvoid}, Ptr{Cvoid}, Culong, NTuple{2,Float64}, Culong, Float64, Clong, Ptr{Cvoid}, Clong, Clong, Float32),
+        objc_class("NSEvent"),
+        sel("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),
+        Culong(5), (51.0, 70.0), Culong(0), 0.0, win_num, C_NULL, 0, 0, 0f0)
+      ccall(:objc_msgSend, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}, Bool), app, sel("postEvent:atStart:"), ev, false)
+      t0 = time()
+      ccall(fn_wait_events, Cvoid, (Cdouble,), 2.0)
+      @test time() - t0 < 1   # it doesn't wait, since there's an event already
+      evts = drain_events()
+      @test any(e -> e[1].kind == MAC_EVT_RESIZE, evts)
+      @test any(e -> e[1].kind == MAC_EVT_MOUSE_MOVE && (e[1].x, e[1].y) == (51.0, 100.0), evts)
+    finally
+      ccall(fn_win_destroy, Cvoid, (Ptr{Cvoid},), mw)
+    end
+  end
+
   @testset "Cmd+<key> keyUp delivery and NaN timeout non-blocking wait_events" begin
     # NaN timeout must return immediately (non-blocking)
     ccall(fn_poll_events, Cvoid, ())

@@ -373,6 +373,19 @@ if Sys.isapple()
       @test MB.window_read_pixel(mw, 8, 9) == (240, 240, 10, 255)
       @test MB.window_read_pixel(mw, 14, 2) == (220, 40, 200, 255)
       @test MB.window_read_pixel(mw, 14, 9) == (40, 210, 220, 255)
+
+      # An opaque window shows a see-through RGBA colour as it is, not darker, whether or not it's scaled
+      for (w, h) in ((16, 12), (3, 2)), alpha in (0, 128)
+        @test MB.window_present_pixels(mw, fill(rgba_px(200, 100, 40, alpha), h, w), w, h; is_bgra=false, by_column=true)
+        @test MB.window_read_pixel(mw, 8, 6) == (200, 100, 40, 255)
+      end
+      # A window that isn't opaque keeps the alpha, so what's behind the window shows through
+      MB.window_set_opaque!(mw, false)
+      for (w, h) in ((16, 12), (3, 2))
+        @test MB.window_present_pixels(mw, fill(rgba_px(200, 100, 40, 128), h, w), w, h; is_bgra=false, by_column=true)
+        @test all(abs.(MB.window_read_pixel(mw, 8, 6) .- (200, 100, 40, 128)) .<= 2)
+      end
+      MB.window_set_opaque!(mw, true)
     finally
       MB.window_destroy(mw)
       ccall(:objc_msgSend, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}), nswin, sel("close"))
