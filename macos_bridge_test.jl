@@ -445,6 +445,43 @@ if Sys.isapple()
     end
   end
 
+  @testset "the menu bar holds the keys that macOS looks for there" begin
+    ask(obj, name) = ccall(:objc_msgSend, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}), obj, sel(name))
+    number(obj, name) = ccall(:objc_msgSend, Int, (Ptr{Cvoid}, Ptr{Cvoid}), obj, sel(name))
+    text(obj) = unsafe_string(Ptr{UInt8}(ask(obj, "UTF8String")))
+    items(menu) = [ccall(:objc_msgSend, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}, Int), menu, sel("itemAtIndex:"), i)
+                   for i in 0:number(menu, "numberOfItems")-1]
+    # Each item with a key, as what it does => (its letter, the keys held with it)
+    keys_of(menu) = Dict(unsafe_string(ccall(:sel_getName, Cstring, (Ptr{Cvoid},), ask(i, "action"))) =>
+                         (text(ask(i, "keyEquivalent")), number(i, "keyEquivalentModifierMask"))
+                         for i in items(menu) if text(ask(i, "keyEquivalent")) != "")
+    ctrl, alt, cmd = 1 << 18, 1 << 19, 1 << 20
+
+    # A window is up, since that's when macOS adds items of its own to the Window menu
+    mw = ccall(fn_win_create, Ptr{Cvoid}, (Cint, Cint, Cint, Cint, Cstring, Bool),
+               Cint(160), Cint(160), Cint(200), Cint(150), "menu bar test", true)
+    @test mw != C_NULL
+    try
+      ccall(fn_poll_events, Cvoid, ())
+      app = ask(objc_class("NSApplication"), "sharedApplication")
+      menus = map(i -> ask(i, "submenu"), items(ask(app, "mainMenu")))
+      @test length(menus) == 2
+      @test menus[2] == ask(app, "windowsMenu")
+      in_app = keys_of(menus[1])
+      @test in_app["terminate:"] == ("q", cmd)
+      @test in_app["hide:"] == ("h", cmd)
+      @test in_app["hideOtherApplications:"] == ("h", alt | cmd)
+      in_window = keys_of(menus[2])
+      @test in_window["performMiniaturize:"] == ("m", cmd)
+      @test "toggleFullScreen:" in keys(in_window)
+      # The items for window tabs would take ⌃Tab from the window
+      @test !any(contains("Tab"), keys(in_window))
+    finally
+      ccall(fn_win_destroy, Cvoid, (Ptr{Cvoid},), mw)
+      drain_events()
+    end
+  end
+
   @testset "cross-thread minifb_macos_wake() wakes GC-safe wait_events in <50ms" begin
     @assert Threads.nthreads() >= 2 "Run with --threads=4 to test cross-thread wake"
     ccall(fn_poll_events, Cvoid, ())

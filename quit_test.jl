@@ -2,8 +2,9 @@
 # only at the next input, and the app's answer said that it wouldn't quit,
 # which stops a Mac from restarting.
 #
-# It opens two real windows, one after the other, for about two seconds
-# each. Run it with `julia --project=. quit_test.jl`.
+# It opens three real windows, one after the other, for about two seconds
+# each. Run it in Ladder's folder, whose version of Skia the Mac library needs:
+# `KIP_FROZEN=1 julia -O0 --threads=4 --project=. ../MiniFB.jl/quit_test.jl`.
 @use Test: @test, @testset
 @use "./main" => MiniFB
 @use "./main" Window
@@ -42,7 +43,30 @@ menu_quit(seconds) = begin
         app, sel("performSelector:withObject:afterDelay:"), sel("terminate:"), C_NULL, seconds)
 end
 
+"Press ⌘Q in `seconds`, by giving the app the key as macOS does"
+press_quit(seconds) = begin
+  cls(name) = ccall(:objc_getClass, Ptr{Cvoid}, (Cstring,), name)
+  app = ccall(:objc_msgSend, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}), cls("NSApplication"), sel("sharedApplication"))
+  q = ccall(:objc_msgSend, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}, Cstring), cls("NSString"), sel("stringWithUTF8String:"), "q")
+  # Type 10 is a key going down, bit 20 is ⌘, and key code 12 is Q
+  event = ccall(:objc_msgSend, Ptr{Cvoid},
+                (Ptr{Cvoid}, Ptr{Cvoid}, Culong, NTuple{2,Float64}, Culong, Float64, Clong, Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}, Bool, Cushort),
+                cls("NSEvent"),
+                sel("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:"),
+                10, (0.0, 0.0), 1 << 20, 0.0, 0, C_NULL, q, q, false, 12)
+  ccall(:objc_msgSend, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}, Float64),
+        app, sel("performSelector:withObject:afterDelay:"), sel("sendEvent:"), event, seconds)
+end
+
 Sys.isapple() && @testset "quitting" begin
+  # Without its library MiniFB opens GLFW's windows, and these tests would say nothing about its own
+  @test MiniFB.backend_name() == (get(ENV, "MINIFB_BACKEND", "native") == "glfw" ? :glfw : :macos)
+
+  # The menu bar has to hold Quit for ⌘Q to do anything
+  @testset "⌘Q" begin
+    @test 1.5 < open_for(_ -> press_quit(2.0), title="⌘Q test") < 4
+  end
+
   @testset "Quit in the app's menu" begin
     @test 1.5 < open_for(_ -> menu_quit(2.0), title="menu quit test") < 4
   end

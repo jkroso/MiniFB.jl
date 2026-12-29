@@ -970,6 +970,53 @@ void dispatch_event(NSEvent *e) {
   [NSApp sendEvent:e];
 }
 
+// The app's name, as the menu shows it: the bundle's, or the program's when it runs without a bundle.
+NSString *app_name() {
+  NSDictionary *info = [[NSBundle mainBundle] infoDictionary];
+  for (NSString *key in @[@"CFBundleDisplayName", @"CFBundleName", @"CFBundleExecutable"]) {
+    id name = info[key];
+    if ([name isKindOfClass:[NSString class]] && [name length] > 0) return name;
+  }
+  return [[NSProcessInfo processInfo] processName];
+}
+
+// Make the menu bar: the app's menu and the Window menu. macOS finds a key such
+// as ⌘Q, ⌘H or ⌘M by looking for a menu item that has it, so without these
+// items the keys do nothing. An app can add its own menus to [NSApp mainMenu].
+void make_menu_bar() {
+  NSString *name = app_name();
+  NSMenu *bar = [[NSMenu alloc] init];
+
+  NSMenu *app = [[NSMenu alloc] init];
+  [[bar addItemWithTitle:@"" action:nil keyEquivalent:@""] setSubmenu:app];
+  [app addItemWithTitle:[@"About " stringByAppendingString:name]
+                 action:@selector(orderFrontStandardAboutPanel:) keyEquivalent:@""];
+  [app addItem:[NSMenuItem separatorItem]];
+  NSMenu *services = [[NSMenu alloc] init];
+  [[app addItemWithTitle:@"Services" action:nil keyEquivalent:@""] setSubmenu:services];
+  [app addItem:[NSMenuItem separatorItem]];
+  [app addItemWithTitle:[@"Hide " stringByAppendingString:name] action:@selector(hide:) keyEquivalent:@"h"];
+  [[app addItemWithTitle:@"Hide Others" action:@selector(hideOtherApplications:) keyEquivalent:@"h"]
+      setKeyEquivalentModifierMask:NSEventModifierFlagOption | NSEventModifierFlagCommand];
+  [app addItemWithTitle:@"Show All" action:@selector(unhideAllApplications:) keyEquivalent:@""];
+  [app addItem:[NSMenuItem separatorItem]];
+  [app addItemWithTitle:[@"Quit " stringByAppendingString:name] action:@selector(terminate:) keyEquivalent:@"q"];
+
+  NSMenu *window = [[NSMenu alloc] initWithTitle:@"Window"];
+  [[bar addItemWithTitle:@"" action:nil keyEquivalent:@""] setSubmenu:window];
+  [window addItemWithTitle:@"Minimise" action:@selector(performMiniaturize:) keyEquivalent:@"m"];
+  [window addItemWithTitle:@"Zoom" action:@selector(performZoom:) keyEquivalent:@""];
+  [window addItem:[NSMenuItem separatorItem]];
+  [window addItemWithTitle:@"Bring All to Front" action:@selector(arrangeInFront:) keyEquivalent:@""];
+  [window addItem:[NSMenuItem separatorItem]];
+  [[window addItemWithTitle:@"Enter Full Screen" action:@selector(toggleFullScreen:) keyEquivalent:@"f"]
+      setKeyEquivalentModifierMask:NSEventModifierFlagControl | NSEventModifierFlagCommand];
+
+  [NSApp setMainMenu:bar];
+  [NSApp setServicesMenu:services];
+  [NSApp setWindowsMenu:window];
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -992,6 +1039,11 @@ extern "C" bool minifb_macos_init() {
                andEventID:kEvtIDQuit];
     }
     if (!g_finished_launching) {
+      // A held letter repeats. By default macOS shows a list of accents for it.
+      [[NSUserDefaults standardUserDefaults] registerDefaults:@{@"ApplePressAndHoldEnabled": @NO}];
+      // Otherwise macOS adds items for window tabs to the Window menu, and they take ⌃Tab
+      [NSWindow setAllowsAutomaticWindowTabbing:NO];
+      make_menu_bar();
       [NSApp finishLaunching];
       g_finished_launching = true;
     }
