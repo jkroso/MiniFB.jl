@@ -12,6 +12,7 @@
 @use "github.com/jkroso/Font.jl/units" px
 @use GeometryBasics: Vec2
 @use Colors: RGB, RGBA, N0f8
+@use GLFW
 
 const ORANGE = (255, 128, 0, 255)
 const BLUE   = (32, 64, 224, 255)
@@ -77,6 +78,13 @@ if Sys.isapple() && backend_name() === :macos
     cc = Cursor(img, Vec2{px}(4px, 4px))
     @test cc.shape === nothing
     @test cc.handle isa Ptr{Cvoid} && cc.handle != C_NULL
+
+    # A window takes a cursor, a symbol, or a shape from GLFW
+    w = Window(title="cursors")
+    for (cursor, shape) in ((Cursor(:hand), :hand), (:pointer, :hand), (GLFW.IBEAM_CURSOR, :ibeam), (GLFW.HAND_CURSOR, :hand))
+      w.cursor = cursor
+      @test w.cursor.shape === shape
+    end
   end
 
   @testset "native macOS event dispatch (keymap, UTF-8 typed, scroll, pinch, swipe, file drop)" begin
@@ -160,14 +168,26 @@ if Sys.isapple() && backend_name() === :macos
       MacOS.dispatch_event!(MacOS.MacEvent(MacOS.MAC_EVT_FILE_DROP, UInt32(0), pw.handle, Int32(0), Int32(2), 0.0, 0.0), "/tmp/a.txt\0/tmp/b.md")
       @test pw.log[6] == (:drop, ["/tmp/a.txt", "/tmp/b.md"])
 
+      # A window that loses the keyboard gets no key-up, so its keys come up then. A mouse button stays down
+      empty!(pw.log)
+      pw.keys = Keys.cmd|Keys.n|Keys.mouse_left
+      MacOS.dispatch_event!(MacOS.MacEvent(MacOS.MAC_EVT_FOCUS, UInt32(0), pw.handle, Int32(0), Int32(0), 0.0, 0.0), "")
+      @test pw.keys == Keys.mouse_left
+      @test length(pw.log) == 2
+      @test any(e -> e[2] isa KeyRelease{Keys.n}, pw.log) && any(e -> e[2] isa KeyRelease{Keys.cmd}, pw.log)
+      MacOS.dispatch_event!(MacOS.MacEvent(MacOS.MAC_EVT_FOCUS, UInt32(0), pw.handle, Int32(1), Int32(0), 0.0, 0.0), "")
+      @test pw.keys == Keys.mouse_left && length(pw.log) == 2
+      pw.keys = Keys(0)
+
       # Closing window ignores subsequent events and does not fire on_closing! twice
+      empty!(pw.log)
       close_calls = Ref(0)
       on_closing!(pw, () -> (close_calls[] += 1; true))
       MacOS.dispatch_event!(MacOS.MacEvent(MacOS.MAC_EVT_CLOSE_REQUEST, UInt32(0), pw.handle, Int32(0), Int32(0), 0.0, 0.0), "")
       MacOS.dispatch_event!(MacOS.MacEvent(MacOS.MAC_EVT_CLOSE_REQUEST, UInt32(0), pw.handle, Int32(0), Int32(0), 0.0, 0.0), "")
       MacOS.dispatch_event!(MacOS.MacEvent(MacOS.MAC_EVT_TYPED, UInt32(0), pw.handle, Int32(0), Int32(0), 0.0, 0.0), "x")
       @test close_calls[] == 1
-      @test length(pw.log) == 6
+      @test isempty(pw.log)
       delete!(MacOS.closing_windows, objectid(pw))
       MiniFB.clear_window_callbacks!(pw)
 
@@ -186,6 +206,41 @@ if Sys.isapple() && backend_name() === :macos
   end
 
   # --- Live native macOS window tests ----------------------------------------
+  objc(name) = ccall(:objc_getClass, Ptr{Cvoid}, (Cstring,), name)
+  msg(obj, name) = ccall(:objc_msgSend, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}), obj, sel(name))
+  msg(obj, name, arg) = ccall(:objc_msgSend, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}), obj, sel(name), arg)
+  nsstring(s) = ccall(:objc_msgSend, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}, Cstring), objc("NSString"), sel("stringWithUTF8String:"), s)
+
+  # A pasteboard of its own, so the test leaves the user's clipboard alone
+  const board = msg(msg(objc("NSPasteboard"), "pasteboardWithUniqueName"), "retain")
+  drag_board(::Ptr{Cvoid}, ::Ptr{Cvoid})::Ptr{Cvoid} = board
+  drag_place(::Ptr{Cvoid}, ::Ptr{Cvoid})::NTuple{2,Float64} = (10.0, 10.0)
+
+  "Drop `paths` on window `w`, by telling its view what macOS tells it"
+  drop!(w, paths) = begin
+    urls = msg(objc("NSMutableArray"), "array")
+    foreach(p -> msg(urls, "addObject:", msg(objc("NSURL"), "fileURLWithPath:", nsstring(p))), paths)
+    msg(board, "clearContents")
+    msg(board, "writeObjects:", urls)
+    class = objc("MiniFBTestDrag")
+    if class == C_NULL
+      class = ccall(:objc_allocateClassPair, Ptr{Cvoid}, (Ptr{Cvoid}, Cstring, Csize_t), objc("NSObject"), "MiniFBTestDrag", 0)
+      ccall(:class_addMethod, Bool, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}, Cstring), class, sel("draggingPasteboard"),
+            @cfunction(drag_board, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid})), "@@:")
+      ccall(:class_addMethod, Bool, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}, Cstring), class, sel("draggingLocation"),
+            @cfunction(drag_place, NTuple{2,Float64}, (Ptr{Cvoid}, Ptr{Cvoid})), "{CGPoint=dd}@:")
+      ccall(:objc_registerClassPair, Cvoid, (Ptr{Cvoid},), class)
+    end
+    view = msg(native_handle(w), "contentView")
+    ccall(:objc_msgSend, Bool, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}), view, sel("performDragOperation:"), msg(msg(class, "alloc"), "init"))
+  end
+
+  const w_drop = Window(title="native macos drop", size=Vec2{px}(200px, 140px), position=Vec2{px}(220px, 220px))
+  # About 140 KB of paths, and then one that follows them
+  const PHOTOS = ["/tmp/photos/$(lpad(i, 5, '0'))-$('x'^70).jpg" for i in 1:1500]
+  const drops = Vector{String}[]
+  MiniFB.onfiledrop(::Window, paths) = push!(drops, paths)
+
   const w_main = Window(title="native macos main", size=Vec2{px}(300px, 200px), position=Vec2{px}(100px, 100px))
   const w_cpu  = Window(title="native macos cpu",  size=Vec2{px}(240px, 160px), position=Vec2{px}(140px, 140px))
   const w_anim = Window(title="native macos anim", size=Vec2{px}(200px, 140px), position=Vec2{px}(180px, 180px))
@@ -216,7 +271,11 @@ if Sys.isapple() && backend_name() === :macos
   MiniFB.frame(w::Window) = begin
     time() > deadline && (close(w); return Drawn())
 
-    if w === w_main
+    if w === w_drop
+      isempty(drops) && (drop!(w, PHOTOS); drop!(w, ["/tmp/last.txt"]); MiniFB.drain_events!())
+      close(w)
+      return Drawn()
+    elseif w === w_main
       main_step[] += 1
       step = main_step[]
       w.wake = 0.05
@@ -407,5 +466,13 @@ if Sys.isapple() && backend_name() === :macos
     @test anim_frames[] >= 4
     @test anim_elapsed[] < 0.15
     @test MiniFB.MacOS.animating_active[] === false
+  end
+
+  open(w_drop)
+
+  @testset "a drop of many files keeps every path" begin
+    @test length(drops) == 2
+    @test drops[1] == PHOTOS
+    @test drops[2] == ["/tmp/last.txt"]
   end
 end

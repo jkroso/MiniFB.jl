@@ -325,6 +325,8 @@ const behind = Set{UInt}()
 const timed = Set{UInt}()
 "True while the loop runs."
 const looping = Ref(false)
+"True when `terminate!` was called while the loop runs."
+const ending = Ref(false)
 "True while the loop waits for input."
 const idle = Ref(false)
 "Set by `wake!`, on any thread: something changed that no window was told of."
@@ -382,7 +384,6 @@ end
 
 # --- Backend property/callback seams (wired in `__init__` by active backend) -
 
-const coerce_cursor_fn = Ref{Function}(c -> c isa Symbol ? Cursor(c) : c)
 const apply_cursor_fn = Ref{Function}((_, _) -> nothing)
 const apply_position_fn = Ref{Function}((_, _) -> nothing)
 const apply_size_fn = Ref{Function}((_, _) -> nothing)
@@ -411,7 +412,7 @@ sync_size!(w::AbstractWindow, size) = begin
 end
 
 Base.setproperty!(w::AbstractWindow, ::Field{:cursor}, cursor) = begin
-  c = coerce_cursor_fn[](cursor)
+  c = cursor isa Cursor ? cursor : Cursor(cursor)
   setfield!(w, :cursor, c)
   isopen(w) && apply_cursor_fn[](w, c)
   cursor
@@ -458,6 +459,7 @@ function __init__()
   empty!(closing_callbacks)
   lock(() -> empty!(unused_cursors), unused_lock)
   looping[] = false
+  ending[] = false
   idle[] = false
   woken[] = false
   queued[] = false
@@ -472,7 +474,7 @@ export int, flt, unpack, Keys, KeyEvent, KeyPress, KeyRelease, MouseMove, Typed,
        onopen, onclose, onclosing, onfocus, onresize, onreposition, onbuffer_resize, drop_gpu!,
        focus_callbacks, closing_callbacks, on_focus!, on_closing!, clear_window_callbacks!, fire_focus!, allow_close,
        use_metal, metal_windows, is_metal_window, windows, waiting, stale, drawn, took, behind, timed,
-       looping, idle, woken, queued, MOST_REST, stale!, on_time, overdue, to_draw,
+       looping, ending, idle, woken, queued, MOST_REST, stale!, on_time, overdue, to_draw,
        release!, over_window, mouse_left!, win_scale, logical_pos, initial_pos, sync_position!, sync_size!,
-       default_screen_fn, cursor_standard_fn, cursor_custom_fn, coerce_cursor_fn,
+       default_screen_fn, cursor_standard_fn, cursor_custom_fn,
        apply_cursor_fn, apply_position_fn, apply_size_fn, apply_title_fn, getscreen_fn, draw_now_fn, px, mm, Length

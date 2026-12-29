@@ -1125,12 +1125,20 @@ extern "C" void minifb_macos_wake() {
   }
 }
 
+// Takes the oldest event off the queue and copies its text to `text_buf`. When the text
+// doesn't fit, the event stays on the queue, and this returns false with the size that
+// the text needs in `text_len`. It's 0 when the queue is empty.
 extern "C" bool minifb_macos_next_event(MacEvent *out, char *text_buf, size_t text_cap, size_t *text_len) {
   QueuedEvent qe;
   {
     std::lock_guard<std::mutex> lock(g_event_mu);
     if (g_events.empty()) {
       if (text_len) *text_len = 0;
+      return false;
+    }
+    const size_t size = g_events.front().text.size();
+    if (text_buf && size > text_cap) {
+      if (text_len) *text_len = size;
       return false;
     }
     qe = std::move(g_events.front());

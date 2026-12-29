@@ -231,7 +231,6 @@ function init!()
   GLFW.WindowHint(GLFW.FOCUS_ON_SHOW, true)
   cursor_standard_fn[] = create_standard_cursor
   cursor_custom_fn[] = create_custom_cursor
-  coerce_cursor_fn[] = c -> c isa Symbol ? Cursor(c) : c isa GLFW.StandardCursorShape ? Cursor(c) : c
   apply_cursor_fn[] = apply_cursor!
   apply_position_fn[] = apply_position!
   apply_size_fn[] = apply_size!
@@ -614,7 +613,13 @@ front!(w::AbstractWindow) = begin
   w
 end
 
-terminate!() = (GLFW.is_initialized() && GLFW.Terminate(); nothing)
+terminate!() = begin
+  GLFW.is_initialized() || return nothing
+  foreach(shut!, copy(windows))
+  destroy_unused_cursors!()
+  GLFW.Terminate()
+  nothing
+end
 
 clipboard(w::AbstractWindow) = begin
   GLFW.is_initialized() || return ""

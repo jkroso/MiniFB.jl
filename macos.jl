@@ -397,7 +397,6 @@ function init!()
   install_quit_delegate!()
   cursor_standard_fn[] = create_standard_cursor
   cursor_custom_fn[] = create_custom_cursor
-  coerce_cursor_fn[] = c -> c isa Symbol ? Cursor(c) : c
   apply_cursor_fn[] = apply_cursor!
   apply_position_fn[] = apply_position!
   apply_size_fn[] = apply_size!
@@ -753,6 +752,19 @@ modifiers!(w::AbstractWindow, mods::UInt32) =
     (mods & bit) != 0 ? (w.keys |= key) : release!(w, key)
   end
 
+"""
+Release each key that's down in window `w`, which has lost the keyboard. macOS
+sends the key-up elsewhere. It still sends `w` the end of a drag, so the mouse
+buttons stay down.
+"""
+release_keys!(w::AbstractWindow) =
+  for (code, key) in MAC_KEYMAP
+    key in w.keys || continue
+    stale!(w)
+    release!(w, key)
+    invokelatest(onkey, w, KeyRelease{key}(Int(code), w))
+  end
+
 mac_mouse_button(button::Int32) =
   button == 0 ? Keys.mouse_left :
   button == 1 ? Keys.mouse_right :
@@ -861,6 +873,7 @@ function dispatch_event!(evt::MacEvent, text::String)
     front = evt.a != 0
     front || mouse_left!(w)
     fire_focus!(w, front)
+    front || release_keys!(w)
   elseif kind == MAC_EVT_CLOSE_REQUEST
     if allow_close(w)
       push!(closing_windows, objectid(w))
@@ -884,15 +897,18 @@ function drain_events!()
   evt = Ref{MacEvent}()
   len = Ref{Csize_t}(0)
   buf = event_text_buf
-  cap = Csize_t(length(buf))
-  while GC.@preserve buf ccall(
+  while true
+    found = GC.@preserve buf ccall(
       s.next_event, Bool, (Ref{MacEvent}, Ptr{UInt8}, Csize_t, Ref{Csize_t}),
-      evt, pointer(buf), cap, len)
-    n = min(Int(len[]), length(buf))
-    txt = n > 0 ? String(buf[1:n]) : ""
-    dispatch_event!(evt[], txt)
+      evt, pointer(buf), length(buf), len)
+    if found
+      dispatch_event!(evt[], String(buf[1:min(len[], length(buf))]))
+    elseif len[] > length(buf)
+      resize!(buf, len[])   # The next event's text, like a drop of many files, needs a bigger buffer
+    else
+      return nothing
+    end
   end
-  nothing
 end
 
 # --- OS-agnostic API implementations -----------------------------------------

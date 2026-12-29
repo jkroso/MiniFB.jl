@@ -1,4 +1,6 @@
 # MiniFB.jl entry point: OS-agnostic core + runtime backend selection (`:macos` native AppKit+Metal or `:glfw`).
+@use "github.com/jkroso/Prospects.jl" @def   # Apps import these three names from here too
+@use GeometryBasics: Vec2, Vec2i
 @use "./types"...
 @use "./metal_bridge" => MetalBridge
 @use "./macos" => MacOS
@@ -44,7 +46,19 @@ trigger_live_resize!(w::AbstractWindow, width::Integer, height::Integer) = backe
 native_handle(w::AbstractWindow) = backend().native_handle(w)
 is_focused(w::AbstractWindow) = backend().is_focused(w)
 front!(w::AbstractWindow) = backend().front!(w)
-terminate!() = backend().terminate!()
+
+"""
+Close every window, without asking `onclosing`, and shut down what MiniFB uses
+to show them. While the loop runs, the loop does this on its next turn, since
+GLFW can't destroy a window inside a callback such as `onkey`.
+"""
+terminate!() = begin
+  looping[] || return backend().terminate!()
+  ending[] = true
+  foreach(close, [waiting; windows])
+  wake!()
+end
+
 clipboard(w::AbstractWindow) = backend().clipboard(w)
 clipboard() = backend().clipboard()
 clipboard!(w::AbstractWindow, text::AbstractString) = backend().clipboard!(w, text)
@@ -127,6 +141,7 @@ Base.open(w::AbstractWindow) = begin
     empty!(waiting)
     b.destroy_unused_cursors!()
     looping[] = false
+    ending[] && (ending[] = false; b.terminate!())
   end
   nothing
 end
