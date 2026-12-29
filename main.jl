@@ -204,6 +204,6 @@ export Window, AbstractWindow, frame, redraw, onkey, KeyPress, KeyRelease, Keys,
        onresize, onreposition, onbuffer_resize, Cursor, Screen, virtual_screen, screens, primary_screen,
        stale!, front!, win_scale, cursor_pos, set_opaque!, is_metal_window, use_metal, metal_windows,
        Drawn, wake!, on_time, int, flt,
-       native_handle, is_focused, terminate!, clipboard, clipboard!, lock_cursor!, set_cursor_pos!,
+       native_handle, is_focused, terminate!, lock_cursor!, set_cursor_pos!,
        cmd_sides, scrolled_by_wheel, set_ime_rect!, on_focus!, on_closing!, framebuffer_size,
        make_context_current, register_drag_types!, set_drag_handler!, backend_name
