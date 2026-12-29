@@ -12,15 +12,17 @@ const active_backend_name = Ref{Symbol}(:glfw)
 backend() = active_backend[]
 backend_name() = active_backend_name[]
 
-function want_native_macos()
-  Sys.isapple() && get(ENV, "MINIFB_BACKEND", "native") != "glfw" && MacOS.available()
-end
+wants_native() = Sys.isapple() && get(ENV, "MINIFB_BACKEND", "native") != "glfw"
+
+"True when MiniFB uses GLFW on a Mac only because its own windows don't work. The first `open` says so."
+const fell_back = Ref(false)
 
 function __init__()
   empty!(metal_windows)
   use_metal[] = get(ENV, "MINIFB_METAL", "1") != "0"
   draw_now_fn[] = draw_now!
-  if want_native_macos()
+  fell_back[] = wants_native() && !MacOS.available()
+  if wants_native() && !fell_back[]
     active_backend[] = MacOS
     active_backend_name[] = :macos
   else
@@ -99,6 +101,10 @@ runs, this returns at once, and the window is on the screen a moment later.
 Base.open(w::AbstractWindow) = begin
   any(o -> o === w, waiting) || isopen(w) || push!(waiting, w)
   looping[] && return nothing
+  if fell_back[]
+    fell_back[] = false
+    @warn "MiniFB opens GLFW windows, because $(MetalBridge.problem())"
+  end
   looping[] = true
   b = backend()
   try

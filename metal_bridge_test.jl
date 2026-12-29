@@ -105,6 +105,25 @@ if Sys.isapple()
       @test MB.library() == "/custom/override/libminifb_skia_metal.dylib"
     end
 
+    # Each version of the native code has a library of its own, so an old one is never loaded
+    @test basename(dirname(MB.built_library())) == MB.source_id()
+    mktempdir() do dir
+      foreach(file -> cp(joinpath(@__DIR__, file), joinpath(dir, file)), MB.SOURCES)
+      @test MB.source_id(dir) == MB.source_id()
+      open(io -> write(io, "// new\n"), joinpath(dir, last(MB.SOURCES)), "a")
+      @test MB.source_id(dir) != MB.source_id()
+    end
+
+    # When there's no library, the user hears why, and what to do about it
+    withenv("MINIFB_METAL_LIB" => "/nowhere/$(MB.LIBRARY)") do
+      @test occursin("isn't at /nowhere", MB.problem())
+    end
+    withenv("MINIFB_METAL_LIB" => nothing) do
+      MB.built[] = "/nowhere/$(MB.LIBRARY)"
+      @test occursin("build_metal.jl", MB.problem())
+      MB.built[] = ""
+    end
+
     # reset! clears cached function pointers; subsequent calls transparently re-resolve
     MB.reset!()
     @test MB.device() == dev1

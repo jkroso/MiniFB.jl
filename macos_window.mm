@@ -922,6 +922,16 @@ MacWindow *find_visible_window() {
   return nullptr;
 }
 
+// Makes this the active app, so its window gets the keyboard. macOS has a newer call,
+// [NSApp activate], but it does nothing while another app is in front, which is usual
+// for a program that was started from a terminal.
+void activate_app() {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+  [NSApp activateIgnoringOtherApps:YES];
+#pragma clang diagnostic pop
+}
+
 void start_display_link() {
   stop_display_link();
   if (@available(macOS 14.0, *)) {
@@ -1229,6 +1239,7 @@ extern "C" MacWindow *minifb_macos_window_create(
 extern "C" void minifb_macos_window_show(MacWindow *mw) {
   @autoreleasepool {
     if (!mw || !mw->window) return;
+    activate_app();
     [mw->window makeKeyAndOrderFront:nil];
     if (g_animating.load(std::memory_order_relaxed) && !g_dl_window) {
       start_display_link();
@@ -1264,6 +1275,9 @@ extern "C" void minifb_macos_window_destroy(MacWindow *mw) {
       start_display_link();
     }
   }
+  // macOS only starts to fade the window out when the app next handles events. After the
+  // last window closes, that might never happen.
+  minifb_macos_poll_events();
 }
 
 extern "C" void *minifb_macos_window_nswindow(MacWindow *mw) {
@@ -1353,14 +1367,7 @@ extern "C" void minifb_macos_window_get_scale(MacWindow *mw, float *sx, float *s
 extern "C" void minifb_macos_window_focus(MacWindow *mw) {
   @autoreleasepool {
     if (!mw || !mw->window) return;
-    if (@available(macOS 14.0, *)) {
-      [NSApp activate];
-    } else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-      [NSApp activateIgnoringOtherApps:YES];
-#pragma clang diagnostic pop
-    }
+    activate_app();
     [mw->window makeKeyAndOrderFront:nil];
   }
 }

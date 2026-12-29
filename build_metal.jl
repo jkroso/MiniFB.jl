@@ -11,7 +11,7 @@ const REVISION = "482de011c920d85fdbe21a81c45852655df6a809"
 const DIGEST = "679eacdde81006f83c2de91641180f6832968f57571af0fa801daf199372e6ec"
 const CACHE = joinpath(homedir(), ".cache", "minifb", "skia-metal")
 
-default_path() = joinpath(CACHE, MetalBridge.LIBRARY)
+default_path() = MetalBridge.built_library()
 
 valid_archive(path) = isfile(path) && bytes2hex(open(sha256, path)) == DIGEST
 
@@ -46,7 +46,7 @@ function compile(out=default_path(); bundled=false)
   artifact = basename(dirname(libdir))
   rpath = bundled ? "@loader_path/../share/julia/artifacts/$artifact/lib" : libdir
   archive = headers()
-  sources = (joinpath(@__DIR__, "metal_bridge.mm"), joinpath(@__DIR__, "macos_window.mm"))
+  sources = joinpath.(@__DIR__, MetalBridge.SOURCES)
   mkpath(dirname(out))
   mktempdir(dirname(out)) do tmp
     run(`tar -xzf $archive -C $tmp --strip-components 1 skia-$REVISION/include skia-$REVISION/modules/skcms`)

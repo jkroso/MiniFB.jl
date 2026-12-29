@@ -1,10 +1,12 @@
 # Julia wrapper around libminifb_skia_metal.dylib (macOS Metal-Skia bridge).
 # Native library handle and function pointers are cached at runtime and cleared in __init__().
 @use Libdl
+@use SHA: sha256
 @use Skia
 
 const LIBRARY = "libminifb_skia_metal.dylib"
 const SKIA_VERSION = v"0.40.1+0"
+const SOURCES = ("metal_bridge.mm", "macos_window.mm")
 
 struct Symbols
   device::Ptr{Cvoid}
@@ -70,6 +72,7 @@ const SYMBOL_NAMES = (
 )
 
 const cached = Ref{Union{Nothing,Tuple{String,Ptr{Cvoid},Symbols}}}(nothing)
+const built = Ref("")
 const cached_window_ctx = Ref{Ptr{Skia.gr_direct_context_t}}(C_NULL)
 const cached_offscreen_ctx = Ref{Ptr{Skia.gr_direct_context_t}}(C_NULL)
 const RESOLVE_LOCK = ReentrantLock()
@@ -78,6 +81,7 @@ const OFFSCREEN_LOCK = ReentrantLock()
 function reset!()
   lock(RESOLVE_LOCK) do
     cached[] = nothing
+    built[] = ""
     cached_window_ctx[] = Ptr{Skia.gr_direct_context_t}(C_NULL)
     cached_offscreen_ctx[] = Ptr{Skia.gr_direct_context_t}(C_NULL)
   end
@@ -86,9 +90,24 @@ end
 
 __init__() = begin
   cached[] = nothing
+  built[] = ""
   cached_window_ctx[] = Ptr{Skia.gr_direct_context_t}(C_NULL)
   cached_offscreen_ctx[] = Ptr{Skia.gr_direct_context_t}(C_NULL)
   nothing
+end
+
+"A name for the native code in `dir`, which changes when the code or its version of Skia does"
+source_id(dir=@__DIR__) =
+  bytes2hex(sha256(join([string(SKIA_VERSION); (read(joinpath(dir, file), String) for file in SOURCES)...], '\0')))[1:16]
+
+"""
+Where `build_metal.jl` puts the library for this version of MiniFB. Each version
+has a folder of its own, so MiniFB never loads a library that was built from
+other code.
+"""
+built_library() = begin
+  isempty(built[]) && (built[] = joinpath(homedir(), ".cache", "minifb", "skia-metal", source_id(), LIBRARY))
+  built[]
 end
 
 function library()
@@ -98,9 +117,18 @@ function library()
   end
   Base.pkgversion(Skia.Skia_jll) == SKIA_VERSION || return nothing
   env = get(ENV, "MINIFB_METAL_LIB", "")
-  isempty(env) || return env
-  cached_lib = joinpath(homedir(), ".cache", "minifb", "skia-metal", LIBRARY)
-  isfile(cached_lib) ? cached_lib : normpath(@__DIR__, "build/skia-metal", LIBRARY)
+  isempty(env) ? built_library() : env
+end
+
+"Why MiniFB can't use `library()`, to follow \"because\" in a message to the user"
+problem() = begin
+  path = library()
+  path === nothing && return "its Mac windows need version $SKIA_VERSION of Skia_jll, and this project has $(Base.pkgversion(Skia.Skia_jll)). Update Skia in this project to get them."
+  isfile(path) && return "it can't use the library for its Mac windows, $path."
+  path == built[] || return "the library for its Mac windows isn't at $path."
+  """
+  the library for its Mac windows isn't built for this version of MiniFB. To build it, run this in your project's folder:
+  julia --project=. $(joinpath(@__DIR__, "build_metal.jl"))"""
 end
 
 function resolve(path)
