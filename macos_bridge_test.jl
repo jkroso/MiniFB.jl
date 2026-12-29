@@ -353,10 +353,12 @@ if Sys.isapple()
     end
   end
 
-  @testset "CADisplayLink emits MAC_EVT_DISPLAY_LINK and stops cleanly" begin
-    mw = ccall(fn_win_create, Ptr{Cvoid}, (Cint, Cint, Cint, Cint, Cstring, Bool),
-               Cint(160), Cint(160), Cint(200), Cint(150), "display link test", true)
-    @test mw != C_NULL
+  @testset "CADisplayLink emits MAC_EVT_DISPLAY_LINK, reattaches across destroy, and stops cleanly" begin
+    mw1 = ccall(fn_win_create, Ptr{Cvoid}, (Cint, Cint, Cint, Cint, Cstring, Bool),
+                Cint(160), Cint(160), Cint(200), Cint(150), "display link test 1", true)
+    mw2 = ccall(fn_win_create, Ptr{Cvoid}, (Cint, Cint, Cint, Cint, Cstring, Bool),
+                Cint(200), Cint(200), Cint(200), Cint(150), "display link test 2", true)
+    @test mw1 != C_NULL && mw2 != C_NULL
     try
       ccall(fn_poll_events, Cvoid, ())
       drain_events()
@@ -374,6 +376,23 @@ if Sys.isapple()
       end
       @test got_dl === true
 
+      # Destroy the hosting window (mw1) while animating; CADisplayLink must invalidate cleanly and reattach to mw2
+      ccall(fn_win_destroy, Cvoid, (Ptr{Cvoid},), mw1)
+      mw1 = C_NULL
+      ccall(fn_poll_events, Cvoid, ())
+      drain_events()
+      got_dl2 = false
+      t1 = time()
+      while time() - t1 < 0.1
+        ccall(fn_wait_events, Cvoid, (Cdouble,), 0.05)
+        evts = drain_events()
+        if any(e -> e[1].kind == MAC_EVT_DISPLAY_LINK, evts)
+          got_dl2 = true
+          break
+        end
+      end
+      @test got_dl2 === true
+
       # Disable animating and verify no further MAC_EVT_DISPLAY_LINK events arrive
       ccall(fn_set_animating, Cvoid, (Bool,), false)
       ccall(fn_poll_events, Cvoid, ())
@@ -383,6 +402,45 @@ if Sys.isapple()
       @test !any(e -> e[1].kind == MAC_EVT_DISPLAY_LINK, evts_after)
     finally
       ccall(fn_set_animating, Cvoid, (Bool,), false)
+      mw1 != C_NULL && ccall(fn_win_destroy, Cvoid, (Ptr{Cvoid},), mw1)
+      mw2 != C_NULL && ccall(fn_win_destroy, Cvoid, (Ptr{Cvoid},), mw2)
+    end
+  end
+
+  @testset "Cmd+<key> keyUp delivery and NaN timeout non-blocking wait_events" begin
+    # NaN timeout must return immediately (non-blocking)
+    ccall(fn_poll_events, Cvoid, ())
+    drain_events()
+    t_nan = time()
+    ccall(fn_wait_events, Cvoid, (Cdouble,), NaN)
+    @test time() - t_nan < 0.05
+
+    # Synthetic Cmd+A keyUp posted to NSApp must be forwarded to keyWindow and emit MAC_EVT_KEY release
+    mw = ccall(fn_win_create, Ptr{Cvoid}, (Cint, Cint, Cint, Cint, Cstring, Bool),
+               Cint(160), Cint(160), Cint(200), Cint(150), "cmd keyup test", true)
+    @test mw != C_NULL
+    try
+      nswin = ccall(fn_win_nswindow, Ptr{Cvoid}, (Ptr{Cvoid},), mw)
+      ccall(:objc_msgSend, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}), nswin, sel("makeKeyWindow"))
+      ccall(fn_poll_events, Cvoid, ())
+      drain_events()
+      app = ccall(:objc_msgSend, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}), objc_class("NSApplication"), sel("sharedApplication"))
+      key_win = ccall(:objc_msgSend, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}), app, sel("keyWindow"))
+      if key_win == nswin
+        win_num = ccall(:objc_msgSend, Clong, (Ptr{Cvoid}, Ptr{Cvoid}), nswin, sel("windowNumber"))
+        # NSEventTypeKeyUp = 11, NSEventModifierFlagCommand = 1 << 20, keyCode 0 = 'a'
+        ev = ccall(:objc_msgSend, Ptr{Cvoid},
+          (Ptr{Cvoid}, Ptr{Cvoid}, Culong, NTuple{2,Float64}, Culong, Float64, Clong, Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}, Bool, Cushort),
+          objc_class("NSEvent"),
+          sel("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:"),
+          Culong(11), (0.0, 0.0), Culong(1 << 20), 0.0, win_num, C_NULL, nsstring("a"), nsstring("a"), false, Cushort(0))
+        @test ev != C_NULL
+        ccall(:objc_msgSend, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}, Bool), app, sel("postEvent:atStart:"), ev, false)
+        ccall(fn_poll_events, Cvoid, ())
+        evts = drain_events()
+        @test any(e -> e[1].kind == MAC_EVT_KEY && e[1].window == mw && e[1].a == 0 && e[1].b == 0 && (e[1].mods & UInt32(8)) != 0, evts)
+      end
+    finally
       ccall(fn_win_destroy, Cvoid, (Ptr{Cvoid},), mw)
     end
   end
@@ -392,21 +450,24 @@ if Sys.isapple()
     ccall(fn_poll_events, Cvoid, ())
     drain_events()
 
-    # Warm up task scheduling on worker thread before timing
-    fetch(Threads.@spawn 1 + 1)
+    # Warm up worker thread task scheduling and GC.gc before timing
+    fetch(Threads.@spawn (sleep(0.001); GC.gc(false); 1))
 
+    t_wake = Ref(0.0)
     t_spawn = Threads.@spawn begin
       sleep(0.01)
       # Trigger a minor GC while main thread is blocked inside gc_safe wait_events
       GC.gc(false)
+      t_wake[] = time()
       ccall(fn_wake, Cvoid, ())
     end
 
     t0 = time()
     @ccall gc_safe=true $fn_wait_events(5.0::Cdouble)::Cvoid
-    elapsed = time() - t0
+    t_done = time()
     wait(t_spawn)
-    @test elapsed < 0.05
+    @test t_done - t_wake[] < 0.05
+    @test t_done - t0 < 0.5
   end
 
   @testset "terminate cleans up cleanly" begin

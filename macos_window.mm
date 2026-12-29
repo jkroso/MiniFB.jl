@@ -257,6 +257,13 @@ NSPoint window_content_top_left(NSWindow *window) {
                      primary_screen_height() - (content.origin.y + content.size.height));
 }
 
+void unlock_cursor(MacWindow *mw) {
+  if (!mw || !mw->cursor_locked) return;
+  mw->cursor_locked = false;
+  CGAssociateMouseAndMouseCursorPosition(true);
+  [NSCursor unhide];
+}
+
 void push_resize_event(MacWindow *mw);
 void push_move_event(MacWindow *mw);
 void stop_display_link();
@@ -809,6 +816,9 @@ void start_display_link();
 - (void)windowDidResignKey:(NSNotification *)notification {
   (void)notification;
   if (!_macWindow) return;
+  unlock_cursor(_macWindow);
+  g_left_cmd.store(false, std::memory_order_relaxed);
+  g_right_cmd.store(false, std::memory_order_relaxed);
   MacEvent evt{};
   evt.kind = MAC_EVT_FOCUS;
   evt.window = _macWindow;
@@ -919,10 +929,11 @@ void start_display_link() {
       g_dl_target = [[MiniFBDisplayLinkTarget alloc] init];
     }
     CADisplayLink *link = nil;
+    MacWindow *attached = nullptr;
     MacWindow *vis = find_visible_window();
     if (vis && vis->view) {
       link = [vis->view displayLinkWithTarget:g_dl_target selector:@selector(tick:)];
-      g_dl_window = vis;
+      if (link) attached = vis;
     } else {
       NSScreen *scr = [NSScreen mainScreen] ?: [[NSScreen screens] firstObject];
       if (scr) {
@@ -932,6 +943,7 @@ void start_display_link() {
     if (link) {
       [link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
       g_ca_display_link = link;
+      g_dl_window = attached;
       return;
     }
   }
@@ -949,6 +961,10 @@ void start_display_link() {
 void dispatch_event(NSEvent *e) {
   if (!e) return;
   if ([e type] == NSEventTypeApplicationDefined && [e subtype] == kWakeEventSubtype) {
+    return;
+  }
+  if ([e type] == NSEventTypeKeyUp && ([e modifierFlags] & NSEventModifierFlagCommand)) {
+    [[NSApp keyWindow] sendEvent:e];
     return;
   }
   [NSApp sendEvent:e];
@@ -988,6 +1004,9 @@ extern "C" void minifb_macos_terminate() {
   @autoreleasepool {
     g_animating.store(false, std::memory_order_relaxed);
     stop_display_link();
+    for (MacWindow *mw : g_windows) {
+      unlock_cursor(mw);
+    }
     std::lock_guard<std::mutex> lock(g_event_mu);
     g_events.clear();
     g_display_link_queued = false;
@@ -999,10 +1018,10 @@ extern "C" void minifb_macos_wait_events(double timeout_sec) {
     if (has_queued_events()) return;
     if (!NSApp) return;
     NSDate *until = nil;
-    if (timeout_sec < 0.0 || !std::isfinite(timeout_sec)) {
-      until = [NSDate distantFuture];
-    } else if (timeout_sec == 0.0) {
+    if (std::isnan(timeout_sec) || timeout_sec == 0.0) {
       until = [NSDate distantPast];
+    } else if (timeout_sec < 0.0 || std::isinf(timeout_sec)) {
+      until = [NSDate distantFuture];
     } else {
       until = [NSDate dateWithTimeIntervalSinceNow:timeout_sec];
     }
@@ -1160,15 +1179,14 @@ extern "C" void minifb_macos_window_show(MacWindow *mw) {
 extern "C" void minifb_macos_window_destroy(MacWindow *mw) {
   @autoreleasepool {
     if (!mw) return;
-    if (mw->cursor_locked) {
-      mw->cursor_locked = false;
-      CGAssociateMouseAndMouseCursorPosition(true);
-      [NSCursor unhide];
-    }
+    unlock_cursor(mw);
     g_windows.erase(std::remove(g_windows.begin(), g_windows.end(), mw), g_windows.end());
     purge_window_events(mw);
 
     bool need_dl_reattach = (g_dl_window == mw);
+    if (need_dl_reattach) {
+      stop_display_link();
+    }
     if (mw->view) mw->view.macWindow = nullptr;
     if (mw->delegate) mw->delegate.macWindow = nullptr;
     if (mw->window) {
@@ -1182,12 +1200,8 @@ extern "C" void minifb_macos_window_destroy(MacWindow *mw) {
     mw->cursor = nil;
     delete mw;
 
-    if (need_dl_reattach) {
-      if (g_animating.load(std::memory_order_relaxed)) {
-        start_display_link();
-      } else {
-        stop_display_link();
-      }
+    if (need_dl_reattach && g_animating.load(std::memory_order_relaxed)) {
+      start_display_link();
     }
   }
 }
@@ -1388,9 +1402,7 @@ extern "C" void minifb_macos_window_lock_cursor(MacWindow *mw, bool locked) {
       CGAssociateMouseAndMouseCursorPosition(false);
       [NSCursor hide];
     } else {
-      mw->cursor_locked = false;
-      CGAssociateMouseAndMouseCursorPosition(true);
-      [NSCursor unhide];
+      unlock_cursor(mw);
     }
   }
 }
