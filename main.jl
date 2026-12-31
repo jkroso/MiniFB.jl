@@ -1,10 +1,18 @@
-# MiniFB.jl entry point: OS-agnostic core + runtime backend selection (`:macos` native AppKit+Metal or `:glfw`).
+# MiniFB.jl entry point: OS-agnostic core + runtime backend selection.
+#
+# Each system has windows of its own: `:macos` (AppKit and Metal), `:windows`
+# (Win32 and OpenGL) and `:x11` (Xlib and OpenGL, on Linux). `:glfw` is for a
+# computer where those don't work, and for `MINIFB_BACKEND=glfw`.
 @use "github.com/jkroso/Prospects.jl" @def   # Apps import these three names from here too
 @use GeometryBasics: Vec2, Vec2i
 @use "./types"...
 @use "./metal_bridge" => MetalBridge
 @use "./macos" => MacOS
+@use "./win32" => Win32
+@use "./x11" => X11
+@use "./context" => GLContext
 @use "./glfw" => GLFWBackend
+@use "./choose" => Choose
 
 const active_backend = Ref{Module}(GLFWBackend)
 const active_backend_name = Ref{Symbol}(:glfw)
@@ -12,19 +20,22 @@ const active_backend_name = Ref{Symbol}(:glfw)
 backend() = active_backend[]
 backend_name() = active_backend_name[]
 
-wants_native() = Sys.isapple() && get(ENV, "MINIFB_BACKEND", "native") != "glfw"
+"The windows that this system has of its own, and their name, or nothing"
+own_windows() = Sys.isapple() ? (MacOS, :macos) : Sys.iswindows() ? (Win32, :windows) : Sys.isunix() ? (X11, :x11) : nothing
+wants_native() = own_windows() !== nothing && get(ENV, "MINIFB_BACKEND", "native") != "glfw"
 
-"True when MiniFB uses GLFW on a Mac only because its own windows don't work. The first `open` says so."
+"True when MiniFB uses GLFW only because the system's own windows don't work. The first `open` says so."
 const fell_back = Ref(false)
+"Why the system's own windows don't work"
+why_fell_back() = Sys.isapple() ? MetalBridge.problem() : own_windows()[1].problem()
 
 function __init__()
   empty!(metal_windows)
   use_metal[] = get(ENV, "MINIFB_METAL", "1") != "0"
   draw_now_fn[] = draw_now!
-  fell_back[] = wants_native() && !MacOS.available()
+  fell_back[] = wants_native() && !own_windows()[1].available()
   if wants_native() && !fell_back[]
-    active_backend[] = MacOS
-    active_backend_name[] = :macos
+    active_backend[], active_backend_name[] = own_windows()
   else
     active_backend[] = GLFWBackend
     active_backend_name[] = :glfw
@@ -66,6 +77,15 @@ clipboard(w::AbstractWindow) = backend().clipboard(w)
 clipboard() = backend().clipboard()
 clipboard!(w::AbstractWindow, text::AbstractString) = backend().clipboard!(w, text)
 clipboard!(text::AbstractString) = backend().clipboard!(text)
+
+"The paths of the files that were copied in a file manager. It's always empty with a Mac's own windows and with GLFW's."
+clipboard_files() = (b = backend(); isdefined(b, :clipboard_files) ? b.clipboard_files() : String[])
+"""
+The picture that was copied, like a screenshot: the kind of its file, "png",
+"jpeg", "webp", "gif" or "bmp", and the bytes of the file. It's nothing when
+there's none, and always with a Mac's own windows and with GLFW's.
+"""
+clipboard_picture() = (b = backend(); isdefined(b, :clipboard_picture) ? b.clipboard_picture() : nothing)
 """
 Hide the pointer and hold it still, so that `cursor_pos(w)` says how far the
 mouse has gone, as a 3D view needs. The pointer is let go while another window
@@ -84,6 +104,33 @@ primary_screen() = backend().primary_screen()
 getscreen(w::AbstractWindow) = backend().getscreen(w)
 set_opaque!(w::AbstractWindow, opaque::Bool) = backend().set_opaque!(w, opaque)
 make_context_current(w::AbstractWindow) = backend().make_context_current(w)
+"""
+Have the mouse move window `w` until its button comes up, as when you drag it by
+its title bar. The window never hears the button go up. False when the backend can't, as on a Mac, where the app asks AppKit.
+"""
+drag_by_mouse!(w::AbstractWindow) = isdefined(backend(), :drag_by_mouse!) && (backend().drag_by_mouse!(w); true)
+"Have the system draw the title bar of `w` dark, or light. False when the backend can't."
+dark_title_bar!(w::AbstractWindow, dark::Bool) = isdefined(backend(), :set_dark!) && (backend().set_dark!(w, dark); true)
+"""
+Show the system's own window for choosing a file over window `w`, and wait
+until the person has chosen or cancelled. It gives the path, or nothing.
+
+- `save`: a name for the file, when it asks where to save one
+- `folder`: true when it asks for a folder
+- `from`: the folder that it starts in
+- `kinds`: the endings of the files that can be chosen, like `["png", "jpg"]`
+
+What you type meanwhile isn't told to `w`. It gives nothing on a Mac, where the
+app asks AppKit, and where `can_choose()` is false.
+"""
+choose_path(w::AbstractWindow; kw...) = begin
+  b = backend()
+  path = Choose.choose_path(Ptr{Cvoid}(native_handle(w)); pump=() -> isdefined(b, :Shared) ? (b.poll_events(); b.Shared.drop_input!()) : nothing, kw...)
+  isdefined(b, :Shared) && b.Shared.drop_input!()
+  path
+end
+"True when `choose_path` can show a window: on Windows, and on Linux when the desktop has a program for it, `zenity` or `kdialog`"
+can_choose() = Choose.can_choose()
 register_drag_types!(w::AbstractWindow, types::AbstractVector{<:AbstractString}) = backend().register_drag_types!(w, types)
 set_drag_handler!(enter_cb, drop_cb) = backend().set_drag_handler!(enter_cb, drop_cb)
 
@@ -109,7 +156,7 @@ Base.open(w::AbstractWindow) = begin
   looping[] && return nothing
   if fell_back[]
     fell_back[] = false
-    @warn "MiniFB opens GLFW windows, because $(MetalBridge.problem())"
+    @warn "MiniFB opens GLFW windows, because $(why_fell_back())"
   end
   looping[] = true
   b = backend()
@@ -189,8 +236,8 @@ const RETRY = 0.25
 "True while `show_again` is queued to run."
 const retrying = Ref(false)
 
-"True when the user can see some of window `w`."
-visible(w::AbstractWindow) =
+"True when the user can see some of window `w`. Only a Mac window asks."
+visible(w::AbstractWindow) = !Sys.isapple() ||
   ccall(:objc_msgSend, Culong, (Ptr{Cvoid}, Ptr{Cvoid}), native_handle(w),
         ccall(:sel_registerName, Ptr{Cvoid}, (Cstring,), "occlusionState")) & 2 != 0
 
@@ -269,11 +316,11 @@ later!(seconds) = begin
   true
 end
 
-export Window, AbstractWindow, frame, redraw, onkey, KeyPress, KeyRelease, Keys, MouseMove, Typed, ontype,
+export choose_path, can_choose, Window, AbstractWindow, frame, redraw, onkey, KeyPress, KeyRelease, Keys, MouseMove, Typed, ontype,
        onopen, onclose, onclosing, onfocus, onmouse, onmouseleave, onscroll, onpinch, onfiledrop,
        onresize, onreposition, onbuffer_resize, Cursor, Screen, virtual_screen, screens, primary_screen,
        stale!, front!, win_scale, cursor_pos, set_opaque!, is_metal_window, use_metal, metal_windows,
        Drawn, wake!, on_time, int, flt,
        native_handle, is_focused, terminate!, lock_cursor!, set_cursor_pos!,
        cmd_sides, scrolled_by_wheel, set_ime_rect!, on_focus!, on_closing!, framebuffer_size,
-       make_context_current, register_drag_types!, set_drag_handler!, backend_name
+       make_context_current, register_drag_types!, set_drag_handler!, drag_by_mouse!, dark_title_bar!, backend_name

@@ -374,14 +374,17 @@ mouse_left!(w::AbstractWindow) = begin
   nothing
 end
 
-"On Windows, GLFW window and cursor coordinates are physical pixels rather than logical points."
-win_scale(w::AbstractWindow; windows::Bool=Sys.iswindows()) = windows ? w.screen.content_scale : Vec2{Float32}(1f0, 1f0)
+"True when the system measures windows and the mouse in the screen's own pixels, as Windows and X11 do, and not in logical ones as a Mac does"
+const physical_pixels = Ref(Sys.iswindows())
+
+"How many of the pixels that the system measures window `w` in make one logical pixel"
+win_scale(w::AbstractWindow; windows::Bool=physical_pixels[]) = windows ? w.screen.content_scale : Vec2{Float32}(1f0, 1f0)
 
 "Convert a window/cursor position `(x, y)` into logical pixels using `scale`."
 logical_pos(x::Real, y::Real, scale) = Vec2{px}(px(x / scale[1]), px(y / scale[2]))
 
 "Physical client-area `(x, y)` for placing a newly opened window so its title bar stays on screen on Windows."
-initial_pos(pos, frame, work, scale; windows::Bool=Sys.iswindows()) = begin
+initial_pos(pos, frame, work, scale; windows::Bool=physical_pixels[]) = begin
   x, y = round(Int, flt(pos[1]) * scale[1]), round(Int, flt(pos[2]) * scale[2])
   windows || return (x, y)
   min_x, min_y = work.x + frame.left, work.y + frame.top
@@ -470,6 +473,7 @@ function __init__()
   idle[] = false
   woken[] = false
   queued[] = false
+  physical_pixels[] = Sys.iswindows()
   use_metal[] = get(ENV, "MINIFB_METAL", "1") != "0"
   default_cursor[] = Cursor(Matrix{NTuple{4,RGBA{Colors.N0f8}}}(undef, 0, 0), Vec2{px}(0px, 0px), :arrow, nothing)
 end
@@ -482,6 +486,6 @@ export int, flt, unpack, Keys, KeyEvent, KeyPress, KeyRelease, MouseMove, Typed,
        focus_callbacks, closing_callbacks, on_focus!, on_closing!, clear_window_callbacks!, fire_focus!, allow_close,
        use_metal, metal_windows, is_metal_window, windows, waiting, stale, drawn, took, behind, unshown, timed,
        looping, ending, idle, woken, queued, MOST_REST, stale!, on_time, overdue, to_draw,
-       release!, over_window, mouse_left!, win_scale, logical_pos, initial_pos, sync_position!, sync_size!,
+       release!, over_window, mouse_left!, win_scale, physical_pixels, logical_pos, initial_pos, sync_position!, sync_size!,
        default_screen_fn, cursor_standard_fn, cursor_custom_fn,
        apply_cursor_fn, apply_position_fn, apply_size_fn, apply_title_fn, getscreen_fn, draw_now_fn, px, mm, Length
