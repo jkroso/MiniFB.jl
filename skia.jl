@@ -1,7 +1,8 @@
 @use "github.com/jkroso/Units.jl" Angle Radian
 @use "." AbstractWindow int flt Drawn drop_gpu! metal_windows is_metal_window framebuffer_size make_context_current
 @use "./metal_bridge" => MetalBridge
-@use "./shaping" core_font line_style with_line line_width caret_offsets glyph_runs GlyphRun samefont fontsize typeface_of has_pictures picture_fit release retain
+@use "./shaping" core_font line_style with_line line_width caret_offsets glyph_runs GlyphRun samefont fontsize typeface_of has_pictures picture_fit release retain flat onespace
+@use "./fallback" => Fallback
 @use Colors...
 @use Skia
 @use ModernGL: GLint, glBindFramebuffer, GL_FRAMEBUFFER, glGetFramebufferAttachmentParameteriv, GL_STENCIL,
@@ -793,6 +794,8 @@ function __init__()
   _stroke_paint[] = C_NULL
   empty!(_textblob_cache)
   empty!(_textwidth_cache)
+  empty!(real_families)   # another computer has other fonts
+  empty!(no_font)
   current_gpu_ctx[] = C_NULL
   fontmgr[] = Skia.sk_fontmgr_ref_default()
   srgb[] = Skia.sk_colorspace_new_srgb()
@@ -852,6 +855,9 @@ SkiaFont(family::String, weight::Skia.sk_font_style_weight_t, slant::Skia.sk_fon
          raw::Ptr{Skia.sk_font_t}, typeface::Ptr{Skia.sk_typeface_t}=Ptr{Skia.sk_typeface_t}(C_NULL)) = begin
   hinting = font_hinting[]
   hint!(raw, hinting)
+  # Letters go where they belong, and not to the nearest whole pixel, as Core Text puts them on a Mac
+  Sys.isapple() || Skia.sk_font_set_subpixel(raw, true)
+  Sys.islinux() && hinting === nothing && Skia.sk_font_set_hinting(raw, Skia.SK_FONT_HINTING_SLIGHT)
   core = core_font(typeface, size)
   mono = typeface != C_NULL && Skia.sk_typeface_is_fixed_pitch(typeface)
   SkiaFont(family, weight, slant, size, raw, _font_metrics(raw), core, line_style(core), mono, hinting, StandIn[])
@@ -859,9 +865,95 @@ end
 
 hint!(raw::Ptr{Skia.sk_font_t}, hinting) = (hinting === nothing || Skia.sk_font_set_hinting(raw, hinting); raw)
 
-function SkiaFont(family=Skia.getDefaultFont(), size=5mm, weight=Skia.SK_FONT_STYLE_WEIGHT_NORMAL, slant=Skia.SK_FONT_STYLE_SLANT_UPRIGHT)
+# What a font of a Mac or of the web is on Windows and on Linux. A Linux desktop
+# gives the three plain names to the fonts that the person chose.
+const LIKE = Dict{String,String}(lowercase(name) => like for (like, names) in
+  ((Sys.iswindows() ? "Segoe UI" : "sans-serif") => ["system-ui", ".AppleSystemUIFont", ".SF NS", "SF Pro", "SF Pro Text", "San Francisco", "BlinkMacSystemFont", "-apple-system", "Segoe UI", "Lucida Grande"],
+   (Sys.iswindows() ? "Arial" : "sans-serif") => ["sans-serif", "Helvetica", "Helvetica Neue", "Arial", "Avenir", "Avenir Next", "Gill Sans", "Optima", "Futura"],
+   (Sys.iswindows() ? "Times New Roman" : "serif") => ["serif", "Times", "Times New Roman"],
+   (Sys.iswindows() ? "Georgia" : "serif") => ["Charter", "Georgia", "New York", "Palatino", "Baskerville", "Iowan Old Style"],
+   (Sys.iswindows() ? "Consolas" : "monospace") => ["monospace", "Menlo", "Monaco", "Courier", "Courier New", "SF Mono", ".SF NS Mono", "Consolas"],
+   (Sys.iswindows() ? "Segoe UI Emoji" : "emoji") => ["emoji", "Apple Color Emoji", "Segoe UI Emoji"],
+   (Sys.iswindows() ? "Segoe UI Symbol" : "sans-serif") => ["Apple Symbols", "Segoe UI Symbol"]) for name in names)
+
+"The name of the family that the typeface `t` is of"
+family_name(t) = begin
+  name = Skia.sk_typeface_get_family_name(t)
+  out = unsafe_string(Skia.sk_string_get_c_str(name))
+  Skia.sk_string_delete(name)
+  out
+end
+
+# The fonts to look for on Linux, the best first, when Fontconfig's answer for a plain name is only DejaVu, its last
+# resort. Helvetica and Arial have fonts of the same widths there, so those two come first for them.
+const LINUX_SANS = ["Inter", "Adwaita Sans", "Ubuntu Sans", "Ubuntu", "Cantarell", "Noto Sans", "Open Sans", "Roboto", "Liberation Sans", "Nimbus Sans", "DejaVu Sans"]
+const LINUX_LIKE = Dict("sans-serif" => LINUX_SANS, "helvetica" => ["Liberation Sans", "Nimbus Sans", "Arimo", LINUX_SANS...],
+                        "serif" => ["Charter", "Bitstream Charter", "XCharter", "Source Serif 4", "Noto Serif", "Liberation Serif", "Nimbus Roman", "DejaVu Serif"],
+                        "monospace" => ["Adwaita Mono", "Ubuntu Sans Mono", "Ubuntu Mono", "Source Code Pro", "Noto Sans Mono", "Liberation Mono", "DejaVu Sans Mono"])
+const real_families = Dict{String,String}()
+const real_families_lock = ReentrantLock()
+
+"""
+The family that Linux has for `family`. Its font system, Fontconfig, answers
+nearly any name with some font, and it can take the regular letters of a name
+like sans-serif from one family and the bold ones from another. So the family is
+chosen once, by its regular letters, and each other style is asked of that one.
+"""
+real_family(manager, family::AbstractString) = @lock real_families_lock get!(real_families, lowercase(family)) do
+  regular = Skia.sk_fontstyle_new(Int32(400), Int32(Skia.SK_FONT_STYLE_WIDTH_NORMAL), Skia.SK_FONT_STYLE_SLANT_UPRIGHT)
+  named(name) = begin
+    t = Skia.sk_fontmgr_match_family_style(manager, String(name), regular)
+    t == C_NULL && return ""
+    found = family_name(t)
+    Skia.sk_typeface_unref(t)
+    found
+  end
+  found = named(family)
+  # Another family stands in for one that isn't installed, and `LIKE` knows better which it should be
+  if lowercase(found) != lowercase(family)
+    plain = get(LIKE, lowercase(family), "sans-serif")
+    like = lowercase(family) in ("helvetica", "helvetica neue", "arial") ? "DejaVu" : named(plain)
+    if isempty(like) || startswith(like, "DejaVu")     # Skia finds none for a plain name that no font has as its other name
+      better = get(LINUX_LIKE, plain == "sans-serif" && lowercase(family) in ("helvetica", "helvetica neue", "arial") ? "helvetica" : plain, String[])
+      i = findfirst(name -> lowercase(named(name)) == lowercase(name), better)
+      like = i === nothing ? named(plain) : better[i]
+    end
+    isempty(like) || (found = like)
+  end
+  Skia.sk_fontstyle_delete(regular)
+  isempty(found) ? String(family) : found
+end
+
+"""
+The installed typeface nearest to `family` in the style `st`. A Mac has a font
+for nearly every name that's asked for here. On Windows and Linux a font
+that's missing gets one like it, and at last the font of the system's own
+labels: Skia draws nothing at all without a typeface.
+"""
+find_typeface(manager, family::AbstractString, st) = begin
+  Sys.islinux() && (family = real_family(manager, family))
+  found = Skia.sk_fontmgr_match_family_style(manager, String(family), st)
+  (Sys.isapple() || found != C_NULL) && return found
+  for like in (get(LIKE, lowercase(family), ""), Sys.iswindows() ? "Segoe UI" : "sans-serif", Sys.iswindows() ? "Arial" : "DejaVu Sans")
+    isempty(like) && continue
+    found = Skia.sk_fontmgr_match_family_style(manager, like, st)
+    found == C_NULL || return found
+  end
+  # No font by any name we know: the first that's installed
+  for i in 0:Int(Skia.sk_fontmgr_count_families(manager))-1
+    said = Skia.sk_string_new_empty()
+    Skia.sk_fontmgr_get_family_name(manager, Int32(i), said)
+    name = unsafe_string(Skia.sk_string_get_c_str(said))
+    Skia.sk_string_delete(said)
+    found = Skia.sk_fontmgr_match_family_style(manager, name, st)
+    found == C_NULL || return found
+  end
+  found
+end
+
+function SkiaFont(family=Skia.getDefaultFont(), size=14, weight=Skia.SK_FONT_STYLE_WEIGHT_NORMAL, slant=Skia.SK_FONT_STYLE_SLANT_UPRIGHT)
   fontStyle = Skia.sk_fontstyle_new(Int32(weight), Int32(Skia.SK_FONT_STYLE_WIDTH_NORMAL), slant)
-  typeface = Skia.sk_fontmgr_match_family_style(fontmgr[], family, fontStyle)
+  typeface = find_typeface(fontmgr[], family, fontStyle)
   Skia.sk_fontstyle_delete(fontStyle)
   size = flt(size)
   skfont = Skia.sk_font_new_with_values(typeface, size, 1.0f0, 0.0f0)
@@ -885,7 +977,49 @@ quicker. That also keeps the arrows that some of them make of `->` out of code.
 """
 shaped(font::SkiaFont, s::Union{String,SubString{String}}) = font.style != C_NULL && !(font.mono && isascii(s))
 
+# A tab and a new line have no letter in most fonts, and off a Mac Skia draws a box for each
+@static if Sys.isapple()
+  plain(s) = s
+else
+  plain(s::String) = flat(s)
+  plain(s::SubString{String}) = any(onespace, s) ? flat(String(s)) : s
+end
+
 const standin_lock = ReentrantLock()
+
+"""
+The Skia font for the letter `c`, which `font` hasn't got: one that already
+stands in for it, or another that has the letter. `picture` asks for an emoji.
+"""
+standin(font::SkiaFont, c::Char, picture::Bool) = @lock standin_lock begin
+  mark = Ptr{Cvoid}(UInt(picture))   # there's no font of Core Text's here, and this keeps the fonts of emoji apart
+  for s in font.standins
+    s.core == mark && Fallback.glyph(s.raw, c) != 0 && return s.raw
+  end
+  # Not a letter that nothing has, each time that it's drawn
+  key = (c, picture)
+  key in no_font && return font.raw
+  style = Skia.sk_fontstyle_new(Int32(font.weight), Int32(Skia.SK_FONT_STYLE_WIDTH_NORMAL), font.slant)
+  emoji = Sys.iswindows() ? "Segoe UI Emoji" : "Noto Color Emoji"
+  typeface = picture ? Skia.sk_fontmgr_match_family_style(fontmgr[], emoji, style) : Ptr{Skia.sk_typeface_t}(C_NULL)
+  typeface == C_NULL && (typeface = Skia.sk_fontmgr_match_family_style_character(fontmgr[], font.family, style, C_NULL, Cint(0), reinterpret(Int32, UInt32(c))))
+  Skia.sk_fontstyle_delete(style)
+  typeface == C_NULL && (push!(no_font, key); return font.raw)
+  raw = hint!(Skia.sk_font_new_with_values(typeface, font.size, 1f0, 0f0), font.hinting)
+  Skia.sk_font_set_subpixel(raw, true)
+  Skia.sk_typeface_unref(typeface)
+  if Fallback.glyph(raw, c) == 0
+    Skia.sk_font_delete(raw)
+    push!(no_font, key)
+    return font.raw
+  end
+  push!(font.standins, StandIn(mark, raw))
+  raw
+end
+const no_font = Set{Tuple{Char,Bool}}()
+
+"The layout of `s` with the fonts that stand in for `font`, or nothing when it needs none"
+pieces(font::SkiaFont, s) = Sys.isapple() ? nothing : Fallback.pieces(font.raw, (c, picture) -> standin(font, c, picture), s)
 
 "The Skia font that draws the glyphs of Core Text's font `core`, in a line of text in `font`"
 drawn_with(font::SkiaFont, core::Ptr{Cvoid}) = begin
@@ -907,7 +1041,16 @@ go of it with `sk_textblob_unref`. `scale` is how much bigger the canvas makes
 what's drawn on it, which only matters to emoji: see `picture_fit`.
 """
 make_textblob(font::SkiaFont, s::String, scale::Real=1)::Ptr{Skia.sk_text_blob_t} = begin
-  shaped(font, s) || return GC.@preserve s Skia.sk_textblob_make_from_text(pointer(s), Csize_t(ncodeunits(s)), font.raw, Skia.SK_TEXT_ENCODING_UTF8)
+  s = plain(s)
+  if !shaped(font, s)
+    p = pieces(font, s)
+    p === nothing && return GC.@preserve s Skia.sk_textblob_make_from_text(pointer(s), Csize_t(ncodeunits(s)), font.raw, Skia.SK_TEXT_ENCODING_UTF8)
+    builder = Skia.sk_textblob_builder_new()
+    foreach(r -> add_run!(builder, r.raw, GlyphRun(C_NULL, r.glyphs, [(Float64(x), 0.0) for x in r.places])), p.runs)
+    blob = Skia.sk_textblob_builder_make(builder)
+    Skia.sk_textblob_builder_delete(builder)
+    return blob
+  end
   with_line(font.style, s) do line
     builder = Skia.sk_textblob_builder_new()
     for run in glyph_runs(line)
@@ -997,7 +1140,10 @@ const _textwidth_cache = Dict{Tuple{UInt,String},Tuple{Float32,SkiaFont}}()
 const TEXTWIDTH_CACHE_MAX = 65_536
 
 function width_of(font::SkiaFont, s::Union{String,SubString{String}})::Float32
+  s = plain(s)
   shaped(font, s) && return with_line(line_width, font.style, String(s))
+  p = pieces(font, s)
+  p === nothing || return Fallback.line_width(p)
   GC.@preserve s Skia.sk_font_measure_text(font.raw, pointer(s), UInt64(ncodeunits(s)), Skia.SK_TEXT_ENCODING_UTF8, C_NULL, C_NULL)
 end
 
@@ -1033,6 +1179,8 @@ text_offsets(font::SkiaFont, str::AbstractString)::Vector{Float32} = begin
   isempty(s) && return Float32[0]
   shaped(font, s) && return with_line(line -> caret_offsets(line, s), font.style, s)
   font.mono && isascii(s) && return width_of(font, "x") .* (0:length(s))
+  p = pieces(font, plain(s))
+  p === nothing || return Float32[0; p.ends]
   Float32[0; cumsum(width_of(font, string(c)) for c in s)]
 end
 
@@ -1052,21 +1200,26 @@ function text_bounds(font::SkiaFont, str::AbstractString)
 end
 
 ink_bounds(font::SkiaFont, s::String)::Skia.sk_rect_t = begin
-  shaped(font, s) || return skia_bounds(font.raw, pointer(s), ncodeunits(s), Skia.SK_TEXT_ENCODING_UTF8, s)
-  with_line(font.style, s) do line
-    ink = nothing
-    for run in glyph_runs(line)
-      raw = drawn_with(font, run.font)
-      for (glyph, (x, y)) in zip(run.glyphs, run.places)
-        id = Ref(glyph)
-        r = GC.@preserve id skia_bounds(raw, pointer_from_objref(id), 2, Skia.SK_TEXT_ENCODING_GLYPH_ID, id)
-        r.right > r.left && r.bottom > r.top || continue   # a space has no ink
-        moved = Skia.sk_rect_t(r.left + Float32(x), r.top - Float32(y), r.right + Float32(x), r.bottom - Float32(y))
-        ink = ink === nothing ? moved : around(ink, moved)
-      end
-    end
-    something(ink, Skia.sk_rect_t(0f0, 0f0, 0f0, 0f0))
+  s = plain(s)
+  if !shaped(font, s)
+    p = pieces(font, s)
+    p === nothing && return skia_bounds(font.raw, pointer(s), ncodeunits(s), Skia.SK_TEXT_ENCODING_UTF8, s)
+    return ink_of([(r.raw, r.glyphs, [(x, 0f0) for x in r.places]) for r in p.runs])
   end
+  with_line(line -> ink_of([(drawn_with(font, r.font), r.glyphs, r.places) for r in glyph_runs(line)]), font.style, s)
+end
+
+"The edges of the ink of `runs`, each a Skia font, its glyphs and their places"
+ink_of(runs)::Skia.sk_rect_t = begin
+  ink = nothing
+  for (raw, glyphs, places) in runs, (glyph, (x, y)) in zip(glyphs, places)
+    id = Ref(glyph)
+    r = GC.@preserve id skia_bounds(raw, pointer_from_objref(id), 2, Skia.SK_TEXT_ENCODING_GLYPH_ID, id)
+    r.right > r.left && r.bottom > r.top || continue   # a space has no ink
+    moved = Skia.sk_rect_t(r.left + Float32(x), r.top - Float32(y), r.right + Float32(x), r.bottom - Float32(y))
+    ink = ink === nothing ? moved : around(ink, moved)
+  end
+  something(ink, Skia.sk_rect_t(0f0, 0f0, 0f0, 0f0))
 end
 
 around(a::Skia.sk_rect_t, b::Skia.sk_rect_t) = Skia.sk_rect_t(min(a.left, b.left), min(a.top, b.top), max(a.right, b.right), max(a.bottom, b.bottom))
@@ -1112,6 +1265,6 @@ end
 
 rounded_rectangle(canvas, origin, size, radius; kwargs...) = rounded_rectangle(canvas, origin[1], origin[2], size[1], size[2], radius; kwargs...)
 
-export arc, drawing, path, rectangle, line, line_to, move_to, rounded_rectangle, text, measure_text, measure_width, text_bounds, text_offsets, make_textblob, font_metrics, drop_buffer!, invalidate_surface!,
+export find_typeface, arc, drawing, path, rectangle, line, line_to, move_to, rounded_rectangle, text, measure_text, measure_width, text_bounds, text_offsets, make_textblob, font_metrics, drop_buffer!, invalidate_surface!,
        with_fill_paint, with_stroke_paint, current_gpu_ctx, gpu_cache_limit, set_gpu_cache_limit!, gpu_cache_usage, purge_gpu_cache!, deferred_gpu_cleanup!,
        metal_available, metal_device, metal_queue, metal_window_context, metal_offscreen_context, wrap_metal_texture, with_metal_surface, metal_offscreen_read!

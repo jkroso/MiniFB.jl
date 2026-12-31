@@ -11,7 +11,8 @@
 # another font for a script that the font doesn't have.
 #
 # There's no Core Text off the Mac. `core_font` gives C_NULL there, and text is
-# drawn by Skia alone.
+# drawn by Skia alone, with other fonts for the letters that a font hasn't got:
+# see fallback.jl.
 @use Skia
 import Base.Unicode: graphemes
 
@@ -22,7 +23,7 @@ const FLOAT64, INT32 = 13, 3   # the names that CFNumber has for them
 
 const CFRef = Ptr{Cvoid}   # any Core Foundation object
 
-release(p::CFRef) = p == C_NULL || ccall((:CFRelease, CF), Cvoid, (CFRef,), p)
+release(p::CFRef) = p == C_NULL || !Sys.isapple() || ccall((:CFRelease, CF), Cvoid, (CFRef,), p)
 retain(p::CFRef) = ccall((:CFRetain, CF), CFRef, (CFRef,), p)
 number(x::Float64) = ccall((:CFNumberCreate, CF), CFRef, (CFRef, Clong, Ref{Float64}), C_NULL, FLOAT64, x)
 number(x::Int32) = ccall((:CFNumberCreate, CF), CFRef, (CFRef, Clong, Ref{Int32}), C_NULL, INT32, x)
@@ -217,4 +218,4 @@ typeface_of(font::CFRef) =
   # than 16 bytes is handed back that way too, so Julia gives the memory. The pointer is the first 8 bytes of it.
   Ptr{Skia.sk_typeface_t}(ccall((:_Z24SkMakeTypefaceFromCTFontPK8__CTFont, Skia.libskia), NTuple{3,UInt}, (CFRef,), font)[1])
 
-export core_font, line_style, with_line, line_width, caret_offsets, glyph_runs, GlyphRun, samefont, fontsize, typeface_of, has_pictures, picture_fit
+export core_font, line_style, with_line, line_width, caret_offsets, glyph_runs, GlyphRun, samefont, fontsize, typeface_of, has_pictures, picture_fit, flat, onespace

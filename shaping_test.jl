@@ -111,9 +111,20 @@ Sys.isapple() && @testset "the caret goes where Core Text says" begin
   @test minimum(@elapsed(text_offsets(helvetica, long)) for _ in 1:5) < 0.02
 end
 
+Sys.isapple() || @testset "a letter that the font hasn't got is drawn in one that has it" begin
+  @test ink(helvetica, "😀") != ink(helvetica, "🎉")
+  @test ink(helvetica, "⌘") != ink(helvetica, "\U10ffff")
+  @test measure_width(helvetica, "a😀b") ≈ measure_width(helvetica, "a") + measure_width(helvetica, "😀") + measure_width(helvetica, "b") atol=0.05
+  @test text_offsets(helvetica, "a😀b")[end] == measure_width(helvetica, "a😀b")
+  @test measure_width(helvetica, "❤\ufe0f") > 0 && length(text_offsets(helvetica, "❤\ufe0f")) == 3
+  before = length(helvetica.standins)
+  foreach(_ -> measure_width(helvetica, "z😀"), 1:3)
+  @test length(helvetica.standins) == before      # one font stands in for all the letters it has
+end
+
 @testset "the ink is where text_bounds says" begin
-  for s in ("AVATAR", "Hi 日本", "x 😀", "سلام")
-    Sys.isapple() || isascii(s) || continue
+  for s in ("AVATAR", "Hi ⌘", "x 😀", "Hi 日本", "سلام")
+    Sys.isapple() || !(s in ("Hi 日本", "سلام")) || continue   # a Linux computer can have no font for these
     left, right = columns(ink(helvetica, s))
     b = text_bounds(helvetica, s)
     @test 20 + b.left <= left <= right <= 20 + b.right + 1
