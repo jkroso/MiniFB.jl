@@ -114,7 +114,7 @@ const choose_format = Ref{Handle}(C_NULL)
 const create_context = Ref{Handle}(C_NULL)
 const swap_interval = Ref{Handle}(C_NULL)
 # The number of the clipboard's text format, and of the arrow cursor
-const CF_DIB, CF_UNICODETEXT, CF_HDROP, CF_DIBV5, IDC_ARROW = UInt32(8), UInt32(13), UInt32(15), UInt32(17), 32512
+const CF_DIB, CF_UNICODETEXT, CF_HDROP, IDC_ARROW = UInt32(8), UInt32(13), UInt32(15), 32512
 const CURSORS = Dict{Symbol,Int}(:arrow => 32512, :ibeam => 32513, :crosshair => 32515, :hand => 32649, :ew_resize => 32644,
   :ns_resize => 32645, :nwse_resize => 32642, :nesw_resize => 32643, :resize_all => 32646, :not_allowed => 32648)
 "A cursor that MiniFB made, which it must destroy. Windows owns those of `CURSORS`."
@@ -996,11 +996,15 @@ clipboard_picture!(png::Vector{UInt8}) = begin
   with_clipboard(false) do
     @ccall user32.EmptyClipboard()::Cint
     kind == 0 || put!_(kind, png)
-    put!_(CF_DIBV5, plain)
+    put!_(CF_DIB, plain)
   end
 end
 
-"The picture in the bytes of a PNG file as Windows keeps one on the clipboard: how big it is and what its bytes mean, then its rows from the last to the first. Nothing when it isn't a picture."
+"""
+The picture in the bytes of a PNG file as Windows keeps one on the clipboard:
+how big it is, then its rows from the last to the first. Such a picture can't
+be clear, so what's clear in it is white. Nothing when it isn't a picture.
+"""
 bitmap(png::Vector{UInt8}) = begin
   data = GC.@preserve png Skia.sk_data_new_with_copy(pointer(png), Csize_t(length(png)))
   image = Skia.sk_image_new_from_encoded(data)
@@ -1008,15 +1012,16 @@ bitmap(png::Vector{UInt8}) = begin
   image == C_NULL && return nothing
   w, h = Int(Skia.sk_image_get_width(image)), Int(Skia.sk_image_get_height(image))
   pixels = Matrix{UInt32}(undef, w, h)
-  info = Ref(Skia.sk_image_info_t(C_NULL, Skia.SK_COLOR_TYPE_BGRA_8888, Skia.SK_ALPHA_TYPE_UNPREMUL, w, h))
+  info = Ref(Skia.sk_image_info_t(C_NULL, Skia.SK_COLOR_TYPE_BGRA_8888, Skia.SK_ALPHA_TYPE_PREMUL, w, h))
   read = GC.@preserve info pixels Skia.sk_image_read_pixels(image, pointer_from_objref(info), pointer(pixels), Csize_t(4w), Cint(0), Cint(0), Skia.sk_image_caching_hint_t(0))
   Skia.sk_image_unref(image)
   read || return nothing
-  out = IOBuffer(sizehint=124 + 4w * h)
-  write(out, UInt32(124), Int32(w), Int32(h), UInt16(1), UInt16(32), UInt32(3), UInt32(4w * h), zeros(UInt32, 4),
-        0x00ff0000, 0x0000ff00, 0x000000ff, 0xff000000, 0x73524742, zeros(UInt32, 12), UInt32(4), zeros(UInt32, 3))
+  # Each colour is multiplied by how solid it is already, so the rest of it is white
+  white(p) = (rest = 0xff - p >> 24; p + (rest << 24 | rest << 16 | rest << 8 | rest))
+  out = IOBuffer(sizehint=40 + 4w * h)
+  write(out, UInt32(40), Int32(w), Int32(h), UInt16(1), UInt16(32), UInt32(0), UInt32(4w * h), zeros(UInt32, 4))
   for row in h:-1:1
-    write(out, view(pixels, :, row))
+    write(out, map(white, view(pixels, :, row)))
   end
   take!(out)
 end

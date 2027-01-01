@@ -217,7 +217,7 @@ end
     file, picture = joinpath(dir, "a plan é.txt"), joinpath(dir, "red.png")
     write(file, "x")
     # A picture of 3 by 2 red pixels
-    write(picture, base64decode("iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAEElEQVR4nGP4z8AARAwQCgAf7gP9i18U1AAAAABJRU5ErkJggg=="))
+    write(picture, base64decode("iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAEElEQVR4nGP4z8AAQQxwFgBB0gX7h/C5SAAAAABJRU5ErkJggg=="))
     if windows_
       ps(code) = run(pipeline(`powershell -NoProfile -STA -Command $code`, stdout=devnull))
       ps("Set-Clipboard -LiteralPath '$file'")
