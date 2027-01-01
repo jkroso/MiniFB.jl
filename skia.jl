@@ -804,10 +804,11 @@ function __init__()
   init_gpu_cache_fns!()
 end
 
-"A Skia font that stands in for one that hasn't got some letter, and Core Text's font that it was made from"
+"A Skia font that stands in for one that hasn't got some letter, and Core Text's font that it was made from, or HarfBuzz's of the same letters"
 struct StandIn
   core::Ptr{Cvoid}
   raw::Ptr{Skia.sk_font_t}
+  pictures::Bool               # it was asked for as a font of emoji, which only matters off a Mac
 end
 
 mutable struct SkiaFont
@@ -817,7 +818,7 @@ mutable struct SkiaFont
   size::Float32
   raw::Ptr{Skia.sk_font_t}
   metrics::NamedTuple{(:ascent,:descent,:capHeight,:xHeight),NTuple{4,Float64}}
-  core::Ptr{Cvoid}             # Core Text's font of the same letters, or C_NULL off the Mac
+  core::Ptr{Cvoid}             # Core Text's font of the same letters, or HarfBuzz's off the Mac
   style::Ptr{Cvoid}            # what `with_line` takes to lay out text in it, or C_NULL
   mono::Bool                   # every letter is as wide as the next
   hinting::Union{Nothing,Skia.sk_font_hinting_t}   # what `font_hinting` was when it was made
@@ -825,13 +826,13 @@ mutable struct SkiaFont
 end
 
 cleanup(f::SkiaFont) = begin
-  Skia.sk_font_delete(f.raw)
   foreach(f.standins) do s
-    Skia.sk_font_delete(s.raw)
     release(s.core)
+    Skia.sk_font_delete(s.raw)
   end
   release(f.style)
   release(f.core)
+  Skia.sk_font_delete(f.raw)
 end
 
 function _font_metrics(raw::Ptr{Skia.sk_font_t})
@@ -965,9 +966,9 @@ end
 
 # --- text --------------------------------------------------------------------
 #
-# Core Text places the letters on a Mac: see shaping.jl. `measure_width`,
-# `text`, `text_bounds` and `text_offsets` all ask it, so what's measured is
-# what's drawn. A blob that's made by hand with `sk_textblob_make_from_text`
+# Core Text places the letters on a Mac: see shaping.jl. Elsewhere HarfBuzz
+# does: see fallback.jl. `measure_width`, `text`, `text_bounds` and
+# `text_offsets` all ask it, so what's measured is what's drawn. A blob that's made by hand with `sk_textblob_make_from_text`
 # has its letters side by side, so make it with `make_textblob` or draw it with `text`.
 
 """
@@ -987,39 +988,43 @@ end
 
 const standin_lock = ReentrantLock()
 
+own_face(font::SkiaFont) = Fallback.Face(font.raw, font.core, false)
+own_face(s::StandIn) = Fallback.Face(s.raw, s.core, s.pictures)
+
 """
-The Skia font for the letter `c`, which `font` hasn't got: one that already
-stands in for it, or another that has the letter. `picture` asks for an emoji.
+The font for the letter `c`, which `font` hasn't got: one that already stands
+in for it, or another that has the letter. `picture` asks for an emoji. It's
+only for Windows and Linux.
 """
 standin(font::SkiaFont, c::Char, picture::Bool) = @lock standin_lock begin
-  mark = Ptr{Cvoid}(UInt(picture))   # there's no font of Core Text's here, and this keeps the fonts of emoji apart
   for s in font.standins
-    s.core == mark && Fallback.glyph(s.raw, c) != 0 && return s.raw
+    s.pictures == picture && Fallback.glyph(s.raw, c) != 0 && return own_face(s)
   end
   # Not a letter that nothing has, each time that it's drawn
   key = (c, picture)
-  key in no_font && return font.raw
+  key in no_font && return own_face(font)
   style = Skia.sk_fontstyle_new(Int32(font.weight), Int32(Skia.SK_FONT_STYLE_WIDTH_NORMAL), font.slant)
   emoji = Sys.iswindows() ? "Segoe UI Emoji" : "Noto Color Emoji"
   typeface = picture ? Skia.sk_fontmgr_match_family_style(fontmgr[], emoji, style) : Ptr{Skia.sk_typeface_t}(C_NULL)
   typeface == C_NULL && (typeface = Skia.sk_fontmgr_match_family_style_character(fontmgr[], font.family, style, C_NULL, Cint(0), reinterpret(Int32, UInt32(c))))
   Skia.sk_fontstyle_delete(style)
-  typeface == C_NULL && (push!(no_font, key); return font.raw)
+  typeface == C_NULL && (push!(no_font, key); return own_face(font))
   raw = hint!(Skia.sk_font_new_with_values(typeface, font.size, 1f0, 0f0), font.hinting)
   Skia.sk_font_set_subpixel(raw, true)
+  core = Fallback.glyph(raw, c) == 0 ? C_NULL : core_font(typeface, font.size)
   Skia.sk_typeface_unref(typeface)
   if Fallback.glyph(raw, c) == 0
     Skia.sk_font_delete(raw)
     push!(no_font, key)
-    return font.raw
+    return own_face(font)
   end
-  push!(font.standins, StandIn(mark, raw))
-  raw
+  push!(font.standins, StandIn(core, raw, picture))
+  own_face(font.standins[end])
 end
 const no_font = Set{Tuple{Char,Bool}}()
 
-"The layout of `s` with the fonts that stand in for `font`, or nothing when it needs none"
-pieces(font::SkiaFont, s) = Sys.isapple() ? nothing : Fallback.pieces(font.raw, (c, picture) -> standin(font, c, picture), s)
+"The layout of `s` in `font` and the fonts that stand in for it, or nothing when Skia alone draws it as well"
+pieces(font::SkiaFont, s) = Sys.isapple() ? nothing : Fallback.pieces(own_face(font), (c, picture) -> standin(font, c, picture), s, font.mono)
 
 "The Skia font that draws the glyphs of Core Text's font `core`, in a line of text in `font`"
 drawn_with(font::SkiaFont, core::Ptr{Cvoid}) = begin
@@ -1030,7 +1035,7 @@ drawn_with(font::SkiaFont, core::Ptr{Cvoid}) = begin
     typeface = typeface_of(core)
     raw = hint!(Skia.sk_font_new_with_values(typeface, fontsize(core), 1f0, 0f0), font.hinting)
     typeface == C_NULL || Skia.sk_typeface_unref(typeface)
-    push!(font.standins, StandIn(retain(core), raw))
+    push!(font.standins, StandIn(retain(core), raw, false))
     raw
   end
 end
@@ -1046,7 +1051,7 @@ make_textblob(font::SkiaFont, s::String, scale::Real=1)::Ptr{Skia.sk_text_blob_t
     p = pieces(font, s)
     p === nothing && return GC.@preserve s Skia.sk_textblob_make_from_text(pointer(s), Csize_t(ncodeunits(s)), font.raw, Skia.SK_TEXT_ENCODING_UTF8)
     builder = Skia.sk_textblob_builder_new()
-    foreach(r -> add_run!(builder, r.raw, GlyphRun(C_NULL, r.glyphs, [(Float64(x), 0.0) for x in r.places])), p.runs)
+    foreach(r -> add_run!(builder, r.raw, GlyphRun(C_NULL, r.glyphs, r.places)), p.runs)
     blob = Skia.sk_textblob_builder_make(builder)
     Skia.sk_textblob_builder_delete(builder)
     return blob
@@ -1180,7 +1185,7 @@ text_offsets(font::SkiaFont, str::AbstractString)::Vector{Float32} = begin
   shaped(font, s) && return with_line(line -> caret_offsets(line, s), font.style, s)
   font.mono && isascii(s) && return width_of(font, "x") .* (0:length(s))
   p = pieces(font, plain(s))
-  p === nothing || return Float32[0; p.ends]
+  p === nothing || return Float32[p.start; p.ends]
   Float32[0; cumsum(width_of(font, string(c)) for c in s)]
 end
 
@@ -1204,7 +1209,7 @@ ink_bounds(font::SkiaFont, s::String)::Skia.sk_rect_t = begin
   if !shaped(font, s)
     p = pieces(font, s)
     p === nothing && return skia_bounds(font.raw, pointer(s), ncodeunits(s), Skia.SK_TEXT_ENCODING_UTF8, s)
-    return ink_of([(r.raw, r.glyphs, [(x, 0f0) for x in r.places]) for r in p.runs])
+    return ink_of([(r.raw, r.glyphs, r.places) for r in p.runs])
   end
   with_line(line -> ink_of([(drawn_with(font, r.font), r.glyphs, r.places) for r in glyph_runs(line)]), font.style, s)
 end

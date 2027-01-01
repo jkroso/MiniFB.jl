@@ -10,10 +10,11 @@
 # letters, makes one picture of an emoji that's many characters, and picks
 # another font for a script that the font doesn't have.
 #
-# There's no Core Text off the Mac. `core_font` gives C_NULL there, and text is
-# drawn by Skia alone, with other fonts for the letters that a font hasn't got:
-# see fallback.jl.
+# There's no Core Text off the Mac. HarfBuzz places the letters there: see
+# fallback.jl and harfbuzz.jl. `core_font` gives HarfBuzz's font, and `line_style`
+# gives C_NULL.
 @use Skia
+@use "./harfbuzz" => HarfBuzz
 import Base.Unicode: graphemes
 
 const CT = "/System/Library/Frameworks/CoreText.framework/CoreText"
@@ -23,7 +24,7 @@ const FLOAT64, INT32 = 13, 3   # the names that CFNumber has for them
 
 const CFRef = Ptr{Cvoid}   # any Core Foundation object
 
-release(p::CFRef) = p == C_NULL || !Sys.isapple() || ccall((:CFRelease, CF), Cvoid, (CFRef,), p)
+release(p::CFRef) = p == C_NULL || (Sys.isapple() ? ccall((:CFRelease, CF), Cvoid, (CFRef,), p) : HarfBuzz.release(p))
 retain(p::CFRef) = ccall((:CFRetain, CF), CFRef, (CFRef,), p)
 number(x::Float64) = ccall((:CFNumberCreate, CF), CFRef, (CFRef, Clong, Ref{Float64}), C_NULL, FLOAT64, x)
 number(x::Int32) = ccall((:CFNumberCreate, CF), CFRef, (CFRef, Clong, Ref{Int32}), C_NULL, INT32, x)
@@ -60,7 +61,8 @@ Its ligatures are off. Asking for that in `line_style` instead would have Core
 Text lay out each line in a copy of the font, which isn't the same font to `samefont`.
 """
 core_font(typeface::Ptr, size::Real)::CFRef = begin
-  (Sys.isapple() && typeface != C_NULL && size > 0) || return C_NULL
+  Sys.isapple() || return HarfBuzz.shaper(typeface, size)
+  (typeface != C_NULL && size > 0) || return C_NULL
   base = ccall((:_Z23SkTypeface_GetCTFontRefPK10SkTypeface, Skia.libskia), CFRef, (CFRef,), typeface)
   base == C_NULL && return C_NULL
   key, optical = string_ref("NSCTFontOpticalSizeAttribute"), number(ccall((:CTFontGetSize, CT), Float64, (CFRef,), base))
@@ -73,7 +75,7 @@ core_font(typeface::Ptr, size::Real)::CFRef = begin
 end
 
 "What Core Text needs to know to lay out text in `font`"
-line_style(font::CFRef)::CFRef = font == C_NULL ? C_NULL : dictionary(CFRef[font_key()], CFRef[font])
+line_style(font::CFRef)::CFRef = font == C_NULL || !Sys.isapple() ? C_NULL : dictionary(CFRef[font_key()], CFRef[font])
 
 "A tab or a new line inside a line of text is as wide as a space, as it is when Skia draws it"
 onespace(c::Char) = c in ('\t', '\n', '\v', '\f', '\r', '\u2028', '\u2029')

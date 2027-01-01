@@ -2,6 +2,7 @@
 # `julia --project=. shaping_test.jl`. The fonts they use come with macOS.
 @use Test: @test, @testset
 @use "./skia" SkiaFont measure_width text text_bounds text_offsets make_textblob drawing
+@use "./harfbuzz" => HarfBuzz
 @use "./shaping" with_line glyph_runs caret_offsets asked_offsets glyph_starts
 @use "github.com/jkroso/Font.jl/units" px
 @use Skia
@@ -109,6 +110,68 @@ Sys.isapple() && @testset "the caret goes where Core Text says" begin
   long = "word "^2000
   text_offsets(helvetica, long)
   @test minimum(@elapsed(text_offsets(helvetica, long)) for _ in 1:5) < 0.02
+end
+
+# HarfBuzz places the letters off a Mac. A project without the package HarfBuzz_jll gets them side by side.
+const has_harfbuzz = !Sys.isapple() && HarfBuzz.open!()
+Sys.isapple() || has_harfbuzz || @info "No HarfBuzz here, so its tests didn't run"
+"The name of a font that has the letter `c`"
+font_with(c) = SkiaFont(Sys.iswindows() ? "Segoe UI" : "DejaVu Sans", 40px)
+
+has_harfbuzz && @testset "HarfBuzz moves letters together, and joins the ones that join" begin
+  font = font_with('ا')
+  alone(s) = sum(measure_width(font, string(c)) for c in s)
+  @test measure_width(font, "AV") < alone("AV") - 1
+  @test measure_width(font, "nnn mmm") ≈ skia_width(font, "nnn mmm") atol=0.05
+  @test text_offsets(font, "AVA")[end] == measure_width(font, "AVA")
+  @test issorted(text_offsets(font, "AVATAR Te fi ffl"))
+  # No ligature, so a caret goes between f and i
+  @test length(unique(text_offsets(font, "fi"))) == 3
+  # Arabic letters join, so the word is narrower than they are alone, and the caret goes from right to left
+  word = "سلام"
+  @test measure_width(font, word) < alone(word) - 5
+  offsets = text_offsets(font, word)
+  @test offsets[1] == measure_width(font, word) && abs(offsets[end]) < 0.01 && issorted(offsets, rev=true) && allunique(offsets)
+  # Between two ways of going, the line's own way decides where the caret is
+  mixed = "ab سلام cd"
+  offsets = text_offsets(font, mixed)
+  @test offsets[1] == 0 && offsets[end] == measure_width(font, mixed)
+  @test offsets[4] ≈ measure_width(font, "ab ") atol=0.5
+  @test issorted(offsets[1:4]) && issorted(offsets[5:7], rev=true) && issorted(offsets[8:end]) && offsets[8] > offsets[5]
+  # Hebrew and a number in it: the number goes from left to right
+  offsets = text_offsets(font, "שלום 123")
+  @test offsets[1] == measure_width(font, "שלום 123") && offsets[7] < offsets[8] < offsets[6] < offsets[5] && offsets[9] == 0
+  # An accent that's a character of its own goes over its letter
+  @test measure_width(font, "e\u0301") ≈ measure_width(font, "é") atol=0.05
+  @test text_offsets(font, "e\u0301x")[2] == text_offsets(font, "e\u0301x")[3]
+  bounds = text_bounds(font, "e\u0301")
+  @test bounds.top < text_bounds(font, "e").top - 3
+end
+
+has_harfbuzz && @testset "an emoji of many characters is one picture" begin
+  one = measure_width(helvetica, "👩")
+  for s in ("👩‍🚀", "👨‍👩‍👧", "👍🏽", "❤\ufe0f", (Sys.iswindows() ? () : ("🇦🇺", "1\ufe0f\u20e3"))...)    # Windows has no pictures of flags
+    @test measure_width(helvetica, s) ≈ one atol=6     # each of two pictures alone would be 50 px wide
+    offsets = text_offsets(helvetica, s)
+    @test length(offsets) == length(s) + 1 && offsets[1] == 0 && all(==(offsets[end]), offsets[2:end])
+  end
+  @test measure_width(helvetica, "a👩‍🚀b") ≈ measure_width(helvetica, "ab") + one atol=1
+end
+
+has_harfbuzz && @testset "a long line is laid out soon, and fonts come and go" begin
+  font = font_with('a')
+  long = "It was a bright cold day in April, and the clocks were striking thirteen. " ^ 20
+  text_offsets(font, long)
+  @test minimum(@elapsed(text_offsets(font, long)) for _ in 1:5) < 0.01
+  for round in 1:5
+    for size in 10:60; measure_width(SkiaFont("sans-serif", (size + round / 10) * px), "AVATAR سلام 😀") end
+    GC.gc()
+  end
+  @test measure_width(font, "AVATAR") > 0
+  # Other threads measure too
+  words = ["word AV $i é 日本 سلام" for i in 1:200]
+  widths = fetch.([Threads.@spawn(measure_width(font, w)) for w in words])
+  @test widths == [measure_width(font, w) for w in words]
 end
 
 Sys.isapple() || @testset "a letter that the font hasn't got is drawn in one that has it" begin
