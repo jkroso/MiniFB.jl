@@ -1001,7 +1001,22 @@ wait_for_input(seconds) = begin
   nothing
 end
 
-wait_events(seconds=Inf) = (wait_for_input(max(0.0, seconds)); poll_events())
+"""
+Take events until one is news for a window, another thread calls `wake!`, or
+`seconds` have passed. Not each message from X is news: a graphics driver gets
+one after each frame, to say that the screen shows it. The loop draws every
+window when a wait ends with nothing due, so if such a message ended the wait,
+each frame would bring on the next one for as long as the window is open.
+"""
+wait_events(seconds=Inf) = begin
+  stop = time() + max(0.0, seconds)
+  while true
+    wait_for_input(max(0.0, stop - time()))
+    poll_events()
+    (woken[] || has_pending_events() || any(w -> objectid(w) in stale, windows) || time() >= stop) && return nothing
+  end
+end
+
 """
 Wait until it's time for the next frame, or for input. The schedule runs a little
 faster than the screen. So `glXSwapBuffers` waits for the screen for the last
@@ -1009,9 +1024,7 @@ part of each frame, which keeps the two in step.
 """
 wait_animating() = begin
   now = time()
-  left = next_frame!(now, 0.97 * s!().period) - now
-  left > 0 && wait_for_input(left)
-  poll_events()
+  wait_events(next_frame!(now, 0.97 * s!().period) - now)
 end
 set_animating!(::Bool) = nothing
 drain_events!() = (server[] === nothing || poll_events(); tell_windows!())

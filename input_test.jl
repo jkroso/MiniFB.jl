@@ -280,15 +280,36 @@ end
   @test settle(() -> b.is_focused(w), 2.0) || (front!(w); settle(() -> b.is_focused(w), 2.0))
 end
 
+"Leave the window with nothing to do, as the loop does when it has drawn it"
+rest!() = (settle(); empty!(MiniFB.stale); MiniFB.woken[] = false; nothing)
+
 @testset "a wake from another thread ends the wait" begin
-  settle()
   for _ in 1:3
+    rest!()
     started = time()
     t = Threads.@spawn (Libc.systemsleep(0.05); MiniFB.wake!())
     b.wait_events(3.0)
     @test time() - started < 1
     wait(t)
   end
+end
+
+# A graphics driver gets a message from X after each frame. When that ended the wait, each frame brought on the next.
+windows_ || @testset "a message that isn't news for the window doesn't end the wait" begin
+  rest!()
+  id = Shared.native(w).system.id
+  X.send_message(id, id, "_MINIFB_NOTHING", [0, 0, 0, 0, 0])
+  flush_()
+  started = time()
+  b.wait_events(0.3)
+  @test time() - started >= 0.29
+  # A key still ends it
+  rest!()
+  tap!(:a)
+  started = time()
+  b.wait_events(3.0)
+  @test time() - started < 1
+  settle()
 end
 
 @testset "it closes when asked, unless the window says no" begin
