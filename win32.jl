@@ -102,6 +102,7 @@ mutable struct System
   spot::NTuple{4,Int}       # where the caret is, for an input method
   bar::NTuple{2,UInt32}     # the colours of the title bar and of its words, or COLOUR_DEFAULT
   before::NTuple{11,UInt32} # where the window was before it filled the screen (a WINDOWPLACEMENT), or zeros while it doesn't
+  const held::Vector{Keys}  # the buttons of the mouse that went down in the window and haven't come up
 end
 
 const COLOUR_DEFAULT = 0xffffffff   # Windows' own colour
@@ -323,7 +324,7 @@ show!(w::AbstractWindow) = begin
   device = @ccall user32.GetDC(window::Handle)::Handle
   n = try
     c = w.cursor.handle isa OwnCursor ? w.cursor.handle.handle : w.cursor.handle isa Handle ? w.cursor.handle : C_NULL
-    Native(w, window, (x, y), room, scale, System(device, make_context(device), style, c, false, 0x0000, false, cloak!(window, true), (0, 0, 0, 0), (COLOUR_DEFAULT, COLOUR_DEFAULT), NOT_FULL))
+    Native(w, window, (x, y), room, scale, System(device, make_context(device), style, c, false, 0x0000, false, cloak!(window, true), (0, 0, 0, 0), (COLOUR_DEFAULT, COLOUR_DEFAULT), NOT_FULL, Keys[]))
   catch
     @ccall user32.DestroyWindow(window::Handle)::Cint
     rethrow()
@@ -405,7 +406,9 @@ end
 hear(n::Native, message::UInt32, wide::UInt, long::Int) = begin
   w, s = n.window, n.system
   if message == WM_MOUSEMOVE
-    hear_mouse(n, (low(long), high(long)))
+    spot = (low(long), high(long))
+    isempty(s.held) || lost_buttons!(n, wide, spot)
+    hear_mouse(n, spot)
   elseif message == WM_SETCURSOR
     (low(long) == HTCLIENT || n.locked) || return nothing
     @ccall user32.SetCursor((n.locked ? C_NULL : s.cursor)::Handle)::Handle
@@ -449,12 +452,16 @@ hear(n::Native, message::UInt32, wide::UInt, long::Int) = begin
     0
   elseif message == WM_DPICHANGED
     n.scale = (wide & 0xffff) / 96f0
-    r = unsafe_load(Ptr{Rect}(long))
+    r = s.before == NOT_FULL ? unsafe_load(Ptr{Rect}(long)) : whole_screen(n.handle)
     @ccall user32.SetWindowPos(n.handle::Handle, C_NULL::Handle, r.left::Cint, r.top::Cint, (r.right - r.left)::Cint, (r.bottom - r.top)::Cint, (SWP_NOZORDER | SWP_NOACTIVATE)::UInt32)::Cint
     measure!(n)
     note!(:scale, w)
     0
   elseif message == WM_DISPLAYCHANGE
+    if s.before != NOT_FULL
+      r = whole_screen(n.handle)
+      @ccall user32.SetWindowPos(n.handle::Handle, C_NULL::Handle, r.left::Cint, r.top::Cint, (r.right - r.left)::Cint, (r.bottom - r.top)::Cint, (SWP_NOZORDER | SWP_NOACTIVATE)::UInt32)::Cint
+    end
     note!(:scale, w)
     nothing
   elseif message == WM_SETFOCUS || message == WM_KILLFOCUS
@@ -518,6 +525,9 @@ hear_button(n::Native, message, wide, spot) = begin
   key = extra ? (high(wide) == 1 ? Keys.mouse_back : Keys.mouse_forward) :
         message in (WM_LBUTTONDOWN, WM_LBUTTONUP) ? Keys.mouse_left :
         message in (WM_RBUTTONDOWN, WM_RBUTTONUP) ? Keys.mouse_right : Keys.mouse_middle
+  held = n.system.held
+  filter!(!=(key), held)
+  pressed && push!(held, key)
   # A drag that goes past the window's edge still belongs to it, until every button is up
   if pressed
     @ccall user32.SetCapture(n.handle::Handle)::Handle
@@ -528,6 +538,21 @@ hear_button(n::Native, message, wide, spot) = begin
   note!(:button, n.window; key, down=pressed, x=spot[1], y=spot[2], mods=modifiers(n.system.altgr))
   extra ? 1 : 0
 end
+
+# The bit for each button in what Windows says with a move of the mouse
+const HELD_BITS = (Keys.mouse_left => 0x01, Keys.mouse_right => 0x02, Keys.mouse_middle => 0x10, Keys.mouse_back => 0x20, Keys.mouse_forward => 0x40)
+
+"""
+Note each button that has come up since the last move, when the window didn't
+hear it. Another window had the mouse by then, as one does after Alt-Tab in the
+middle of a drag, and the drag would go on with no button down.
+"""
+lost_buttons!(n::Native, wide, spot) =
+  for (key, bit) in HELD_BITS
+    key in n.system.held && wide & bit == 0 || continue
+    filter!(!=(key), n.system.held)
+    note!(:button, n.window; key, down=false, x=spot[1], y=spot[2], mods=modifiers(n.system.altgr))
+  end
 
 "How many lines, or letters, the person's settings scroll by for one notch of a wheel. Windows starts with 3."
 per_notch(across::Bool) = begin
@@ -781,6 +806,9 @@ end
 
 is_full_screen(w::AbstractWindow) = (n = native(w); n !== nothing && n.system.before != NOT_FULL)
 
+"All of the screen that most of the window is on, with the part behind the taskbar"
+whole_screen(window) = monitor_info(@ccall user32.MonitorFromWindow(window::Handle, 2::UInt32)::Handle).all
+
 """
 Have window `w` fill its screen with no frame and with no taskbar, or with
 `on` false put it back where it was, and as big. Windows keeps the taskbar
@@ -796,7 +824,7 @@ full_screen!(w::AbstractWindow, on::Bool) = begin
     place = Ref((UInt32(44), ntuple(_ -> 0x00000000, 10)...))
     @ccall(user32.GetWindowPlacement(window::Handle, place::Ref{NTuple{11,UInt32}})::Cint) == 0 && return w
     s.before = place[]
-    r = monitor_info(@ccall user32.MonitorFromWindow(window::Handle, 2::UInt32)::Handle).all
+    r = whole_screen(window)
     s.style &= ~WS_OVERLAPPEDWINDOW
     style(now & ~WS_OVERLAPPEDWINDOW)
     @ccall user32.SetWindowPos(window::Handle, C_NULL::Handle, r.left::Cint, r.top::Cint, (r.right - r.left)::Cint, (r.bottom - r.top)::Cint,
@@ -823,6 +851,7 @@ button go up: Windows takes that.
 drag_by_mouse!(w::AbstractWindow) = begin
   n = native(w)
   n === nothing && return w
+  filter!(!=(Keys.mouse_left), n.system.held)
   @ccall user32.ReleaseCapture()::Cint
   @ccall user32.PostMessageW(n.handle::Handle, WM_NCLBUTTONDOWN::UInt32, HTCAPTION::UInt, 0::Int)::Cint
   w

@@ -817,6 +817,8 @@ copied_as(kinds) = begin
     given[] || continue
     # Its owner sends a lot of data in parts, and each is there once the last was taken
     @ccall libX11.XSelectInput(s.display::Display, s.helper::XID, 0x400000::Clong)::Cint
+    # X says each time that this property changes, and it has done so for the one that's here now. That isn't news of a part.
+    wait_for(_ -> false, PropertyNotify, s.helper, 0.0)
     data = read_text(s.helper, "MINIFB_COPY"; take=true)
     LAST_KIND[] == atom("INCR") || return kind => data
     parts = IOBuffer()
@@ -881,14 +883,17 @@ copy!_(it) = begin
 end
 
 # What's on its way to other programs in parts, since it's too long for one: by the window and the property that
-# a part goes in, what kind it is, and the bytes, with how many are gone. A program takes a part by deleting it.
-const parts = Dict{Tuple{XID,XID},Tuple{XID,Vector{UInt8},Base.RefValue{Int}}}()
+# a part goes in, what kind it is, and the bytes, with how many are gone and when the last one went. A program takes
+# a part by deleting it.
+mutable struct Parts; const kind::XID; const data::Vector{UInt8}; gone::Int; at::Float64 end
+const parts = Dict{Tuple{XID,XID},Parts}()
 "How many bytes of a part"
 const PART = 200_000
 
 "Have the program with the window `asker` get `data` in parts"
 give_parts!(s::Server, asker::XID, place::XID, kind::XID, data) = begin
-  parts[(asker, place)] = (kind, data isa String ? Vector{UInt8}(data) : data, Ref(0))
+  filter!(((_, p),) -> time() - p.at < 60, parts)   # a program that closed halfway takes no more
+  parts[(asker, place)] = Parts(kind, data isa String ? Vector{UInt8}(data) : data, 0, time())
   @ccall libX11.XSelectInput(s.display::Display, asker::XID, 0x400000::Clong)::Cint
   size = Culong[length(data isa String ? codeunits(data) : data)]
   @ccall libX11.XChangeProperty(s.display::Display, asker::XID, place::XID, atom("INCR")::XID, 32::Cint, 0::Cint, size::Ptr{Culong}, 1::Cint)::Cint
@@ -896,10 +901,11 @@ end
 
 "The program with the window `asker` took a part, so it gets the next one. An empty one is the end."
 next_part!(s::Server, asker::XID, place::XID) = begin
-  kind, data, gone = parts[(asker, place)]
-  some = data[gone[]+1:min(gone[] + PART, length(data))]
-  gone[] += length(some)
-  bytes!(asker, place, kind, some)
+  p = parts[(asker, place)]
+  some = p.data[p.gone+1:min(p.gone + PART, length(p.data))]
+  p.gone += length(some)
+  p.at = time()
+  bytes!(asker, place, p.kind, some)
   @ccall libX11.XFlush(s.display::Display)::Cint
   isempty(some) && delete!(parts, (asker, place))
   nothing

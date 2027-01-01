@@ -165,6 +165,21 @@ end
   move!(w, 200, 150); settle()
 end
 
+windows_ && @testset "a button that came up in another window" begin
+  for (name, key) in (:left => Keys.mouse_left, :right => Keys.mouse_right, :back => Keys.mouse_back)
+    button!(name, true); settle()
+    @test key in w.keys
+    # Another window takes the mouse, as one does when the person presses Alt-Tab in the middle of a drag
+    @ccall "user32".ReleaseCapture()::Cint
+    move!(w, 460, 150); settle()
+    button!(name, false); settle()
+    e = after(() -> move!(w, 200, 150), () -> (:release, key) in heard)
+    @test count(==((:release, key)), e) == 1 && !(key in w.keys)
+    name == :right && (tap!(:alt); settle())   # closes what the click opened on the desktop
+  end
+  front!(w); settle(() -> b.is_focused(w), 1.0)
+end
+
 @testset "the wheel" begin
   up(e) = [x[2] for x in e if x[1] === :scroll]
   # X counts from where the wheel was, so the first turn after the mouse comes in can be lost
@@ -206,6 +221,16 @@ end
     @test there()
     after(() -> MiniFB.full_screen!(w))   # again changes nothing
     @test MiniFB.is_full_screen(w) && there()
+    # A screen with another scale, or another size
+    if windows_
+      dpi, small = round(UInt, 96 * s.content_scale[1]), Ref((Int32(10), Int32(10), Int32(300), Int32(200)))
+      say(message, wide, long) = @ccall "user32".SendMessageW(w.handle::Ptr{Cvoid}, message::UInt32, wide::UInt, long::Ptr{Cvoid})::Int
+      GC.@preserve small after(() -> say(0x02e0, dpi << 16 | dpi, Base.unsafe_convert(Ptr{Cvoid}, small)))
+      @test there()
+      @ccall "user32".SetWindowPos(w.handle::Ptr{Cvoid}, C_NULL::Ptr{Cvoid}, 10::Cint, 10::Cint, 300::Cint, 200::Cint, 0x14::UInt32)::Cint
+      after(() -> say(0x007e, UInt(32), C_NULL))
+      @test there()
+    end
     after(() -> MiniFB.full_screen!(w, false), () -> !MiniFB.is_full_screen(w) && b.framebuffer_size(w) == room, 2.0)
     settle()
     @test !MiniFB.is_full_screen(w) && b.framebuffer_size(w) == room && all(abs.(Shared.native(w).place .- place) .<= 2)
@@ -230,7 +255,8 @@ end
     for text in ("from xclip é", "long text " ^ 80_000)
       open(io -> write(io, text), `xclip -selection clipboard -i`, "w")
       settle(() -> clipboard() == text, 1.0)     # xclip ends before X has its request
-      @test clipboard() == text
+      # It's whole each time, and after X has said something else of the clipboard's window
+      @test all(i -> (isodd(i) && X.now!(); clipboard() == text), 1:5)
     end
   end
   @testset "files and pictures that another program copied" begin
