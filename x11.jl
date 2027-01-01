@@ -66,6 +66,7 @@ mutable struct System
   owed::Int64                   # the count that the desktop waits for, or -1
   edges::NTuple{4,Int}          # of the desktop's frame: left, right, top and bottom
   spot::NTuple{2,Int}           # where the caret is, for an input method
+  full::Bool                    # it fills its screen, as the desktop says
 end
 
 "How far a wheel or a touchpad has turned, as X counts it: which number it is, how many make a notch, and the last count"
@@ -398,7 +399,7 @@ show!(w::AbstractWindow) = begin
   end
   describe!(id, w, place, room, placed)
   c = w.cursor.handle isa XID ? w.cursor.handle : XID(0)
-  n = Native(w, handle(id), place, room, scale, System(id, context, colours, input_context(s, id), sync_counter(s, id), c, -1, (0, 0, 0, 0), (-1, -1)))
+  n = Native(w, handle(id), place, room, scale, System(id, context, colours, input_context(s, id), sync_counter(s, id), c, -1, (0, 0, 0, 0), (-1, -1), false))
   select_scrolls!(s, id)
   c == 0 || @ccall libX11.XDefineCursor(s.display::Display, id::XID, c::XID)::Cint
   GLContext.users[context] = 1
@@ -568,6 +569,9 @@ hear!(e::Ptr{UInt8}) = begin
     if at(XID, e, 40) == atom("_NET_FRAME_EXTENTS")
       edges = numbers(id, "_NET_FRAME_EXTENTS")
       length(edges) == 4 && (n.system.edges = Tuple(edges))
+    elseif at(XID, e, 40) == atom("_NET_WM_STATE")
+      n.system.full = atom("_NET_WM_STATE_FULLSCREEN") in numbers(id, "_NET_WM_STATE")
+      note!(:stale, w)
     end
   elseif kind == ClientMessage
     hear_message!(s, n, e)
@@ -1184,6 +1188,18 @@ front!(w::AbstractWindow) = begin
   isempty(numbers(s.root, "_NET_SUPPORTING_WM_CHECK")) &&   # no desktop to give it the keyboard
     @ccall libX11.XSetInputFocus(s.display::Display, id::XID, 2::Cint, 0::Culong)::Cint
   stale!(w)
+  w
+end
+
+is_full_screen(w::AbstractWindow) = (n = native(w); n !== nothing && n.system.full)
+"""
+Ask the desktop to have window `w` fill its screen with no frame, or with `on`
+false to put it back where it was. The desktop takes a moment, and a computer
+with no desktop does nothing.
+"""
+full_screen!(w::AbstractWindow, on::Bool) = begin
+  n = native(w)
+  n === nothing || send_message(s!().root, n.system.id, "_NET_WM_STATE", [on ? 1 : 0, atom("_NET_WM_STATE_FULLSCREEN"), 0, 1, 0], 0x180000)
   w
 end
 

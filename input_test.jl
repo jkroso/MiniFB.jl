@@ -190,6 +190,29 @@ end
   @test isapprox(w.position[1].value, 200, atol=2) && isapprox(w.position[2].value, 160, atol=2)
 end
 
+@testset "it fills the screen, and goes back where it was" begin
+  s = first(screens())
+  whole = round.(Int, (s.size[1].value, s.size[2].value) .* s.content_scale[1])
+  there() = b.framebuffer_size(w) == whole && Shared.native(w).place == (0, 0)
+  frame_w(big) = (big ? @ccall("user32".ShowWindow(w.handle::Ptr{Cvoid}, 3::Cint)::Cint) : @ccall("user32".ShowWindow(w.handle::Ptr{Cvoid}, 9::Cint)::Cint))
+  # From its usual size, and on Windows from a window made as big as the taskbar allows
+  for big in (windows_ ? (false, true) : (false,))
+    big && (after(() -> frame_w(true)); @test !MiniFB.is_full_screen(w))
+    place, room = Shared.native(w).place, b.framebuffer_size(w)
+    @test !MiniFB.is_full_screen(w) && !there()
+    events = after(() -> MiniFB.full_screen!(w), () -> MiniFB.is_full_screen(w) && there(), 2.0)
+    @test MiniFB.is_full_screen(w) && there() && b.is_focused(w)
+    settle()
+    @test there()
+    after(() -> MiniFB.full_screen!(w))   # again changes nothing
+    @test MiniFB.is_full_screen(w) && there()
+    after(() -> MiniFB.full_screen!(w, false), () -> !MiniFB.is_full_screen(w) && b.framebuffer_size(w) == room, 2.0)
+    settle()
+    @test !MiniFB.is_full_screen(w) && b.framebuffer_size(w) == room && all(abs.(Shared.native(w).place .- place) .<= 2)
+  end
+  windows_ && after(() -> frame_w(false))
+end
+
 @testset "the clipboard" begin
   before = clipboard()
   for text in ("plain", "é ß 漢字 👩‍🚀", "two\nlines\n", "", "long " ^ 60_000)

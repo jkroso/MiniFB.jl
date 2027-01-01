@@ -65,7 +65,7 @@ const SC_KEYMENU, SIZE_MINIMIZED = 0xf100, 1
 const VK_SHIFT, VK_CONTROL, VK_LWIN, VK_RWIN, VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU, VK_PROCESSKEY =
   0x10, 0x11, 0x5b, 0x5c, 0xa2, 0xa3, 0xa4, 0xa5, 0xe5
 const WS_OVERLAPPEDWINDOW, WS_CLIP, WS_EX_APPWINDOW, WS_EX_ACCEPTFILES = 0x00cf0000, 0x06000000, 0x00040000, 0x00000010
-const SWP_NOSIZE, SWP_NOMOVE, SWP_NOZORDER, SWP_NOACTIVATE = 0x01, 0x02, 0x04, 0x10
+const SWP_NOSIZE, SWP_NOMOVE, SWP_NOZORDER, SWP_NOACTIVATE, SWP_FRAMECHANGED, SWP_NOOWNERZORDER = 0x01, 0x02, 0x04, 0x10, 0x20, 0x0200
 const CLASS = "MiniFBWindow"
 "The timer that draws a window while Windows holds the program in a loop of its own"
 const MEANWHILE = UInt(1)
@@ -101,9 +101,11 @@ mutable struct System
   cloaked::Bool             # it's open, and it isn't shown until its first frame is drawn
   spot::NTuple{4,Int}       # where the caret is, for an input method
   bar::NTuple{2,UInt32}     # the colours of the title bar and of its words, or COLOUR_DEFAULT
+  before::NTuple{11,UInt32} # where the window was before it filled the screen (a WINDOWPLACEMENT), or zeros while it doesn't
 end
 
 const COLOUR_DEFAULT = 0xffffffff   # Windows' own colour
+const NOT_FULL = ntuple(_ -> 0x00000000, 11)
 
 # --- what the program has one of --------------------------------------------------
 
@@ -321,7 +323,7 @@ show!(w::AbstractWindow) = begin
   device = @ccall user32.GetDC(window::Handle)::Handle
   n = try
     c = w.cursor.handle isa OwnCursor ? w.cursor.handle.handle : w.cursor.handle isa Handle ? w.cursor.handle : C_NULL
-    Native(w, window, (x, y), room, scale, System(device, make_context(device), style, c, false, 0x0000, false, cloak!(window, true), (0, 0, 0, 0), (COLOUR_DEFAULT, COLOUR_DEFAULT)))
+    Native(w, window, (x, y), room, scale, System(device, make_context(device), style, c, false, 0x0000, false, cloak!(window, true), (0, 0, 0, 0), (COLOUR_DEFAULT, COLOUR_DEFAULT), NOT_FULL))
   catch
     @ccall user32.DestroyWindow(window::Handle)::Cint
     rethrow()
@@ -773,6 +775,41 @@ front!(w::AbstractWindow) = begin
   @ccall user32.BringWindowToTop(w.handle::Handle)::Cint
   @ccall user32.SetForegroundWindow(w.handle::Handle)::Cint
   @ccall user32.SetFocus(w.handle::Handle)::Handle
+  stale!(w)
+  w
+end
+
+is_full_screen(w::AbstractWindow) = (n = native(w); n !== nothing && n.system.before != NOT_FULL)
+
+"""
+Have window `w` fill its screen with no frame and with no taskbar, or with
+`on` false put it back where it was, and as big. Windows keeps the taskbar
+behind a window that's as big as its screen.
+"""
+full_screen!(w::AbstractWindow, on::Bool) = begin
+  n = native(w)
+  (n === nothing || is_full_screen(w) == on) && return w
+  s, window = n.system, n.handle
+  style(new) = @ccall user32.SetWindowLongW(window::Handle, (-16)::Cint, new::UInt32)::Int32
+  now = @ccall(user32.GetWindowLongW(window::Handle, (-16)::Cint)::Int32) % UInt32
+  if on
+    place = Ref((UInt32(44), ntuple(_ -> 0x00000000, 10)...))
+    @ccall(user32.GetWindowPlacement(window::Handle, place::Ref{NTuple{11,UInt32}})::Cint) == 0 && return w
+    s.before = place[]
+    r = monitor_info(@ccall user32.MonitorFromWindow(window::Handle, 2::UInt32)::Handle).all
+    s.style &= ~WS_OVERLAPPEDWINDOW
+    style(now & ~WS_OVERLAPPEDWINDOW)
+    @ccall user32.SetWindowPos(window::Handle, C_NULL::Handle, r.left::Cint, r.top::Cint, (r.right - r.left)::Cint, (r.bottom - r.top)::Cint,
+                               (SWP_NOOWNERZORDER | SWP_FRAMECHANGED)::UInt32)::Cint
+  else
+    place = Ref(s.before)
+    s.before = NOT_FULL
+    s.style |= WS_OVERLAPPEDWINDOW
+    style(now | WS_OVERLAPPEDWINDOW)
+    @ccall user32.SetWindowPlacement(window::Handle, place::Ref{NTuple{11,UInt32}})::Cint
+    @ccall user32.SetWindowPos(window::Handle, C_NULL::Handle, 0::Cint, 0::Cint, 0::Cint, 0::Cint,
+                               (SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED)::UInt32)::Cint
+  end
   stale!(w)
   w
 end
