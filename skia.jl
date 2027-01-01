@@ -1270,6 +1270,13 @@ end
 
 rounded_rectangle(canvas, origin, size, radius; kwargs...) = rounded_rectangle(canvas, origin[1], origin[2], size[1], size[2], radius; kwargs...)
 
-export find_typeface, arc, drawing, path, rectangle, line, line_to, move_to, rounded_rectangle, text, measure_text, measure_width, text_bounds, text_offsets, make_textblob, font_metrics, drop_buffer!, invalidate_surface!,
+"""
+The name to ask Skia for when it's to say which faces a family has. Linux gives
+a plain name like serif the faces of many families at once, so there it's the one
+that `real_family` chooses. Another name stays as it is.
+"""
+one_family(manager, family::AbstractString) = Sys.islinux() && haskey(LIKE, lowercase(family)) ? real_family(manager, family) : String(family)
+
+export one_family, find_typeface, arc, drawing, path, rectangle, line, line_to, move_to, rounded_rectangle, text, measure_text, measure_width, text_bounds, text_offsets, make_textblob, font_metrics, drop_buffer!, invalidate_surface!,
        with_fill_paint, with_stroke_paint, current_gpu_ctx, gpu_cache_limit, set_gpu_cache_limit!, gpu_cache_usage, purge_gpu_cache!, deferred_gpu_cleanup!,
        metal_available, metal_device, metal_queue, metal_window_context, metal_offscreen_context, wrap_metal_texture, with_metal_surface, metal_offscreen_read!

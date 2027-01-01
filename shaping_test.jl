@@ -3,6 +3,7 @@
 @use Test: @test, @testset
 @use "./skia" SkiaFont measure_width text text_bounds text_offsets make_textblob drawing
 @use "./harfbuzz" => HarfBuzz
+@use "./fallback" => Fallback
 @use "./shaping" with_line glyph_runs caret_offsets asked_offsets glyph_starts
 @use "github.com/jkroso/Font.jl/units" px
 @use Skia
@@ -172,6 +173,20 @@ has_harfbuzz && @testset "a long line is laid out soon, and fonts come and go" b
   words = ["word AV $i é 日本 سلام" for i in 1:200]
   widths = fetch.([Threads.@spawn(measure_width(font, w)) for w in words])
   @test widths == [measure_width(font, w) for w in words]
+end
+
+# Linux can have fonts of an old kind, Type 1, that HarfBuzz can't read. Their text was blank.
+has_harfbuzz && Sys.islinux() && @testset "every font that's installed draws its letters" begin
+  for i in 0:Int(Skia.sk_fontmgr_count_families(Skia.sk_fontmgr_ref_default()))-1
+    said = Skia.sk_string_new_empty()
+    Skia.sk_fontmgr_get_family_name(Skia.sk_fontmgr_ref_default(), Int32(i), said)
+    name = unsafe_string(Skia.sk_string_get_c_str(said))
+    Skia.sk_string_delete(said)
+    font = SkiaFont(name, 30px)
+    Fallback.glyph(font.raw, 'A') == 0 && continue
+    @test any(ink(font, "AVA")) 
+    @test measure_width(font, "AVA") > 10
+  end
 end
 
 Sys.isapple() || @testset "a letter that the font hasn't got is drawn in one that has it" begin

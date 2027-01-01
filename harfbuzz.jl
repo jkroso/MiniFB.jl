@@ -16,6 +16,9 @@
 @use Skia
 
 const Libdl = Base.Libc.Libdl
+"The number that a font has for a name of four letters"
+tag(s) = foldl((n, c) -> n << 8 | UInt32(c), s; init=UInt32(0))
+const CMAP = tag("cmap")
 const Handle = Ptr{Cvoid}
 
 const HARFBUZZ = (Base.PkgId(Base.UUID("2e76f6c2-a576-52d4-95c1-20adfe4de566"), "HarfBuzz_jll"), :libharfbuzz,
@@ -129,9 +132,14 @@ end
 
 const UNIT = 1024f0   # HarfBuzz counts in whole numbers, and this many of them are one px
 
-"HarfBuzz's font for the Skia typeface `typeface` at `size`, or C_NULL where there's no HarfBuzz"
+"""
+HarfBuzz's font for the Skia typeface `typeface` at `size`, or C_NULL where
+there's no HarfBuzz. It's C_NULL too for a font with no table of its letters, as
+one of the old kind called Type 1, which Linux still has. Skia reads those alone.
+"""
 shaper(typeface::Ptr, size::Real)::Handle = begin
   (typeface != C_NULL && size > 0 && open!()) || return C_NULL
+  ccall(SKIA[2], Csize_t, (Handle, UInt32), typeface, CMAP) == 0 && return C_NULL
   font = @hb hb_font_create(face(Handle(typeface))::Handle)::Handle
   scale = round(Cint, size * UNIT)
   @hb hb_font_set_scale(font::Handle, scale::Cint, scale::Cint)::Cvoid
@@ -210,7 +218,6 @@ struct Info glyph::UInt32; mask::UInt32; cluster::UInt32; a::UInt32; b::UInt32 e
 struct Position x::Int32; y::Int32; right::Int32; up::Int32; a::UInt32 end
 struct Feature tag::UInt32; value::UInt32; from::UInt32; to::UInt32 end
 
-tag(s) = foldl((n, c) -> n << 8 | UInt32(c), s; init=UInt32(0))
 off(s) = Feature(tag(s), 0, 0, typemax(UInt32))
 # The ligatures a script can do without, like fi, so that a caret fits between any two letters
 const NO_LIGATURES = [off("liga"), off("clig")]
