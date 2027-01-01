@@ -1,11 +1,11 @@
-# choose.jl: the system's own window for choosing a file, on Windows and on Linux.
+# choose.jl: the system's own window for choosing a file, and the one for asking a question, on Windows and on Linux.
 #
 # Windows shows it for a program that asks through COM, its way of calling an
 # object: a pointer to a table of functions, each known by its place in the
 # table. On Linux it belongs to the desktop, which has a program for it:
 # `zenity` in GNOME and most others, and `kdialog` in KDE.
 #
-# A Mac's app asks AppKit itself, so `choose_path` gives nothing there.
+# A Mac's app asks AppKit itself, so `choose_path` and `ask_person` give nothing there.
 
 """
 Show the system's own window for choosing a file over the window `owner`, and
@@ -22,7 +22,20 @@ choose_path(owner::Ptr{Cvoid}=C_NULL; save::AbstractString="", from::AbstractStr
   Sys.isapple() ? nothing : ask_desktop(owner, String(save), from, endings, folder, pump)
 end
 
-"True when `choose_path` can show a window: always on Windows, and on Linux when the desktop has a program for it"
+"""
+Ask the person the question `title` in the system's own window over the window
+`owner`, and wait for the answer. `words` are under it, in smaller letters.
+`buttons` are the answers, and it gives the number of the one they click. The
+first is the safe one: it's what closing the window or pressing Escape gives.
+It gives nothing when there's nothing to ask with.
+"""
+ask_person(owner::Ptr{Cvoid}=C_NULL; title::AbstractString, words::AbstractString="", buttons, app::AbstractString="", pump=() -> nothing) = begin
+  buttons = String[buttons...]
+  Sys.iswindows() ? question_windows(owner, String(app), String(title), String(words), buttons) :
+  Sys.isapple() ? nothing : question_desktop(owner, String(app), String(title), String(words), buttons, pump)
+end
+
+"True when `choose_path` and `ask_person` can show a window: always on Windows, and on Linux when the desktop has a program for it"
 can_choose() = Sys.iswindows() || !Sys.isapple() && desktop_program() !== nothing
 
 # --- Linux ----------------------------------------------------------------------------------------
@@ -55,9 +68,49 @@ end
 ask_desktop(owner, save, from, kinds, folder, pump) = begin
   program = desktop_program()
   program === nothing && return nothing
+  code, path = answer_of(desktop_command(program, UInt(owner), save, from, kinds, folder), owner, pump)
+  code == 0 && isabspath(path) ? path : nothing
+end
+
+"The command that asks the question `title`. kdialog gives Return the first of its buttons, so that one is never the one that says yes when there's another."
+question_command((name, path), owner::Integer, app, title, words, buttons) = begin
+  text = isempty(words) ? title : "$title\n\n$words"
+  heading = isempty(app) ? String[] : ["--title", app]
+  args = if name == "kdialog"
+    over = owner == 0 ? String[] : ["--attach", string(owner)]
+    length(buttons) == 1 ? [over; heading; "--msgbox"; text] :
+    length(buttons) == 2 ? [over; heading; "--yes-label"; buttons[1]; "--no-label"; buttons[2]; "--yesno"; text] :
+      [over; heading; "--yes-label"; buttons[3]; "--no-label"; buttons[2]; "--cancel-label"; buttons[1]; "--yesnocancel"; text]
+  else
+    # zenity reads a backslash as the start of a sign of its own
+    said = ["--text"; replace(text, '\\' => "\\\\"); "--no-markup"; "--width"; "440"]
+    length(buttons) == 1 ? ["--info"; "--modal"; heading; said; "--ok-label"; buttons[1]] :
+      ["--question"; "--modal"; heading; said; "--default-cancel"; "--cancel-label"; buttons[1]; "--ok-label"; buttons[2]; reduce(vcat, (["--extra-button", b] for b in buttons[3:end]); init=String[])]
+  end
+  Cmd([path; args])
+end
+
+"The number of the button that the program `name` says was clicked, from its exit code and what it printed. Anything else, like a window that was closed, is the first button."
+clicked(name, code, said, buttons) = begin
+  length(buttons) == 1 && return 1
+  name == "kdialog" && return length(buttons) == 2 ? (code == 1 ? 2 : 1) : code == 0 ? 3 : code == 1 ? 2 : 1
+  code == 0 ? 2 : something(findfirst(==(said), buttons), 1)
+end
+
+question_desktop(owner, app, title, words, buttons, pump) = begin
+  program = desktop_program()
+  program === nothing && return nothing
+  code, said = answer_of(question_command(program, UInt(owner), app, title, words, buttons), owner, pump)
+  # Neither program ends with another number, unless it couldn't start or show a window
+  0 <= code <= 2 || return nothing
+  clicked(program[1], code, said, buttons)
+end
+
+"Run the desktop's program `cmd` over the X window `owner` until it ends. It gives its exit code, and what it printed."
+answer_of(cmd, owner, pump) = begin
   said = Pipe()
   # The desktop's programs find their own libraries, and not the ones that this program came with
-  cmd = addenv(desktop_command(program, UInt(owner), save, from, kinds, folder), "LD_LIBRARY_PATH" => nothing, "WINDOWID" => string(UInt(owner)))
+  cmd = addenv(cmd, "LD_LIBRARY_PATH" => nothing, "WINDOWID" => string(UInt(owner)))
   asked = run(pipeline(ignorestatus(cmd), stdin=devnull, stdout=said, stderr=devnull); wait=false)
   close(said.in)
   answer = @async read(said, String)
@@ -65,8 +118,8 @@ ask_desktop(owner, save, from, kinds, folder, pump) = begin
     pump()
     sleep(0.02)
   end
-  path = String(chomp(fetch(answer)))
-  asked.exitcode == 0 && isabspath(path) ? path : nothing
+  # A program that a signal ended has no exit code of its own
+  (asked.termsignal == 0 ? asked.exitcode : -1, String(chomp(fetch(answer))))
 end
 
 # --- Windows --------------------------------------------------------------------------------------
@@ -143,4 +196,69 @@ show_dialog(d::Ptr{Cvoid}, owner, save, from, kinds, folder) = begin
   path
 end
 
-export choose_path, can_choose
+# Windows draws a question with buttons of our own names only for a program that asks for version 6 of its controls. A
+# manifest asks for it, and this one is only for the thread that asks, so the rest of the program needs none.
+const CONTROLS = """
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <dependency><dependentAssembly>
+    <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
+  </dependentAssembly></dependency>
+</assembly>
+"""
+
+struct ActivationContext
+  size::UInt32; flags::UInt32; source::Ptr{UInt16}; cpu::UInt16; language::UInt16; folder::Ptr{UInt16}; resource::Ptr{UInt16}; app::Ptr{UInt16}; mod::Ptr{Cvoid}
+end
+
+"Call `f` with version 6 of Windows' controls in this thread. It gives nothing when Windows hasn't got it."
+with_controls(f) = begin
+  path = tempname() * ".manifest"
+  write(path, CONTROLS)
+  source, cookie = wide_text(path), Ref{UInt}(0)
+  context = GC.@preserve source begin
+    asked = Ref(ActivationContext(sizeof(ActivationContext), 0, pointer(source), 0, 0, C_NULL, C_NULL, C_NULL, C_NULL))
+    @ccall "kernel32".CreateActCtxW(asked::Ref{ActivationContext})::Ptr{Cvoid}
+  end
+  rm(path, force=true)
+  context == Ptr{Cvoid}(-1 % UInt) && return nothing
+  try
+    (@ccall "kernel32".ActivateActCtx(context::Ptr{Cvoid}, cookie::Ref{UInt})::Int32) == 0 && return nothing
+    try
+      f()
+    finally
+      @ccall "kernel32".DeactivateActCtx(0::UInt32, cookie[]::UInt)::Int32
+    end
+  finally
+    @ccall "kernel32".ReleaseActCtx(context::Ptr{Cvoid})::Cvoid
+  end
+end
+
+"The bytes of `parts`, one after the other with nothing between, as Windows packs what a question is made of"
+packed(parts...) = (io = IOBuffer(); foreach(p -> write(io, p isa Ptr ? UInt(p) : p), parts); take!(io))
+
+question_windows(owner, app, title, words, buttons) = with_controls() do
+  lib = @ccall "kernel32".LoadLibraryW(wide_text("comctl32.dll")::Ptr{UInt16})::Ptr{Cvoid}
+  lib == C_NULL && return nothing
+  show = @ccall "kernel32".GetProcAddress(lib::Ptr{Cvoid}, "TaskDialogIndirect"::Cstring)::Ptr{Cvoid}
+  show == C_NULL && return nothing
+  # The safe answer is at the right, where Windows has Cancel. The numbers under 100 are Windows' own buttons, and 2 is a window that was closed.
+  order = [2:length(buttons); 1]
+  app, title, words, names = wide_text(app), wide_text(title), wide_text(words), wide_text.(buttons)
+  answer = Ref{Cint}(0)
+  GC.@preserve app title words names begin
+    list = packed((x for i in order for x in (Int32(100 + i), pointer(names[i])))...)
+    GC.@preserve list begin
+      # Escape closes it, it's over the window, and it's as wide as its words need
+      flags = 0x00000008 | 0x00001000 | 0x01000000
+      none = C_NULL
+      asked = packed(UInt32(160), owner, none, flags, UInt32(0), pointer(app), none, pointer(title), pointer(words), UInt32(length(buttons)), pointer(list), Int32(101),
+                     UInt32(0), none, Int32(0), none, none, none, none, none, none, none, none, UInt32(0))
+      shown = @ccall gc_safe=true $show(asked::Ptr{UInt8}, answer::Ref{Cint}, C_NULL::Ptr{Cvoid}, C_NULL::Ptr{Cvoid})::Int32
+      shown < 0 && return nothing
+    end
+  end
+  answer[] > 100 ? Int(answer[]) - 100 : 1
+end
+
+export choose_path, can_choose, ask_person

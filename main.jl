@@ -134,7 +134,21 @@ choose_path(w::AbstractWindow; kw...) = begin
   isdefined(b, :Shared) && b.Shared.drop_input!()
   path
 end
-"True when `choose_path` can show a window: on Windows, and on Linux when the desktop has a program for it, `zenity` or `kdialog`"
+"""
+Ask the person the question `title` in the system's own window over window
+`w`, and wait for the answer. `words` are under it, in smaller letters, and
+`app` is the name of the app. `buttons` are the answers, and it gives the
+number of the one they click. The first is the safe one: it's what closing the
+window gives. What you type meanwhile isn't told to `w`. It gives nothing on a
+Mac, where the app asks AppKit, and where `can_choose()` is false.
+"""
+ask_person(w::AbstractWindow; kw...) = begin
+  b = backend()
+  answer = Choose.ask_person(Ptr{Cvoid}(native_handle(w)); pump=() -> isdefined(b, :Shared) ? (b.poll_events(); b.Shared.drop_input!()) : nothing, kw...)
+  isdefined(b, :Shared) && b.Shared.drop_input!()
+  answer
+end
+"True when `choose_path` and `ask_person` can show a window: on Windows, and on Linux when the desktop has a program for it, `zenity` or `kdialog`"
 can_choose() = Choose.can_choose()
 register_drag_types!(w::AbstractWindow, types::AbstractVector{<:AbstractString}) = backend().register_drag_types!(w, types)
 set_drag_handler!(enter_cb, drop_cb) = backend().set_drag_handler!(enter_cb, drop_cb)
@@ -321,7 +335,7 @@ later!(seconds) = begin
   true
 end
 
-export choose_path, can_choose, Window, AbstractWindow, frame, redraw, onkey, KeyPress, KeyRelease, Keys, MouseMove, Typed, ontype,
+export choose_path, can_choose, ask_person, Window, AbstractWindow, frame, redraw, onkey, KeyPress, KeyRelease, Keys, MouseMove, Typed, ontype,
        onopen, onclose, onclosing, onfocus, onmouse, onmouseleave, onscroll, onpinch, onfiledrop,
        onresize, onreposition, onbuffer_resize, Cursor, Screen, virtual_screen, screens, primary_screen,
        stale!, front!, win_scale, cursor_pos, set_opaque!, is_metal_window, use_metal, metal_windows,
