@@ -112,6 +112,11 @@ drag_by_mouse!(w::AbstractWindow) = isdefined(backend(), :drag_by_mouse!) && (ba
 "Have the system draw the title bar of `w` dark, or light. False when the backend can't."
 dark_title_bar!(w::AbstractWindow, dark::Bool) = isdefined(backend(), :set_dark!) && (backend().set_dark!(w, dark); true)
 """
+Have the system draw the title bar of `w` in the colour `bar`, and its words in
+`words`. Asking for the colours that it has costs nothing. False when the backend can't.
+"""
+colour_title_bar!(w::AbstractWindow, bar, words) = isdefined(backend(), :set_bar_colour!) && (backend().set_bar_colour!(w, bar, words); true)
+"""
 Show the system's own window for choosing a file over window `w`, and wait
 until the person has chosen or cancelled. It gives the path, or nothing.
 
@@ -323,4 +328,4 @@ export choose_path, can_choose, Window, AbstractWindow, frame, redraw, onkey, Ke
        Drawn, wake!, on_time, int, flt,
        native_handle, is_focused, terminate!, lock_cursor!, set_cursor_pos!,
        cmd_sides, scrolled_by_wheel, set_ime_rect!, on_focus!, on_closing!, framebuffer_size,
-       make_context_current, register_drag_types!, set_drag_handler!, drag_by_mouse!, dark_title_bar!, backend_name
+       make_context_current, register_drag_types!, set_drag_handler!, drag_by_mouse!, dark_title_bar!, colour_title_bar!, backend_name

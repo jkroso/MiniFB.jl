@@ -13,7 +13,7 @@
 @use Libdl
 @use "github.com/jkroso/Font.jl/units" px
 @use GeometryBasics: Vec2
-@use Colors: RGBA, N0f8
+@use Colors: RGBA, N0f8, red, green, blue
 @use "./types"...
 @use "./native"...
 @use "./native" => Shared
@@ -99,7 +99,10 @@ mutable struct System
   altgr::Bool               # Windows says that Ctrl is down, and it's the AltGr key
   cloaked::Bool             # it's open, and it isn't shown until its first frame is drawn
   spot::NTuple{4,Int}       # where the caret is, for an input method
+  bar::NTuple{2,UInt32}     # the colours of the title bar and of its words, or COLOUR_DEFAULT
 end
+
+const COLOUR_DEFAULT = 0xffffffff   # Windows' own colour
 
 # --- what the program has one of --------------------------------------------------
 
@@ -317,7 +320,7 @@ show!(w::AbstractWindow) = begin
   device = @ccall user32.GetDC(window::Handle)::Handle
   n = try
     c = w.cursor.handle isa OwnCursor ? w.cursor.handle.handle : w.cursor.handle isa Handle ? w.cursor.handle : C_NULL
-    Native(w, window, (x, y), room, scale, System(device, make_context(device), style, c, false, 0x0000, false, cloak!(window, true), (0, 0, 0, 0)))
+    Native(w, window, (x, y), room, scale, System(device, make_context(device), style, c, false, 0x0000, false, cloak!(window, true), (0, 0, 0, 0), (COLOUR_DEFAULT, COLOUR_DEFAULT)))
   catch
     @ccall user32.DestroyWindow(window::Handle)::Cint
     rethrow()
@@ -867,6 +870,22 @@ set_dark!(w::AbstractWindow, dark::Bool) = begin
   n = native(w)
   n === nothing || any((20, 19)) do what
     @ccall(dwmapi.DwmSetWindowAttribute(n.handle::Handle, what::UInt32, Ref{Cint}(dark)::Ref{Cint}, 4::UInt32)::Int32) == 0
+  end
+  w
+end
+
+"A colour as Windows has it: blue, green and red, from the top"
+colour_ref(c) = (part(x) = round(UInt32, 255clamp(Float64(x), 0, 1)); part(blue(c)) << 16 | part(green(c)) << 8 | part(red(c)))
+
+"Have Windows draw the title bar in the colour `bar`, and its words in `words`. Windows 11 can, and Windows 10 keeps its own colours."
+set_bar_colour!(w::AbstractWindow, bar, words) = begin
+  n = native(w)
+  n === nothing && return w
+  asked = (colour_ref(bar), colour_ref(words))
+  n.system.bar == asked && return w
+  n.system.bar = asked
+  for (what, colour) in zip((35, 36), asked)
+    @ccall dwmapi.DwmSetWindowAttribute(n.handle::Handle, what::UInt32, Ref(colour)::Ref{UInt32}, 4::UInt32)::Int32
   end
   w
 end
