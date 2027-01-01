@@ -1160,6 +1160,20 @@ trigger_live_resize!(w::AbstractWindow, width::Integer, height::Integer) = begin
   draw_meanwhile!()
 end
 
+"""
+Note the X server's time as it is now. A desktop keeps a window back that asks
+for the front with an older time than the person's last click. This is for a
+click that no window of this program had, like one on a file in another program.
+"""
+now!() = begin
+  s = s!()
+  @ccall libX11.XSelectInput(s.display::Display, s.helper::XID, 0x400000::Clong)::Cint
+  numbers!(s.helper, "MINIFB_NOW", "CARDINAL", [1])
+  # The server says when it changed
+  wait_for(e -> at(XID, e, 40) == atom("MINIFB_NOW") && (s.time = at(Culong, e, 48); true), PropertyNotify, s.helper, 0.5)
+  nothing
+end
+
 front!(w::AbstractWindow) = begin
   n = native(w)
   n === nothing && return w
