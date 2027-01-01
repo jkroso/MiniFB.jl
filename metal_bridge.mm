@@ -5,6 +5,7 @@
 #import <Foundation/Foundation.h>
 #import <AppKit/AppKit.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/CATransaction.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Metal/Metal.h>
 
@@ -114,6 +115,7 @@ struct MetalWindow {
   sk_sp<SkSurface> retained;
   int width = 0;
   int height = 0;
+  bool rest_filled = false;   // the layer's own colour is that of the frame in `retained`
 };
 
 struct OffscreenSurface {
@@ -154,6 +156,18 @@ extern "C" GrDirectContext *minifb_metal_offscreen_context() {
 // Window lifecycle
 // ---------------------------------------------------------------------------
 
+namespace {
+
+void match_scale(MetalWindow *mw) {
+  NSView *view = mw->view;
+  const CGFloat scale = view.window ? view.window.backingScaleFactor : 0;
+  if (scale > 0) mw->layer.contentsScale = scale;
+}
+
+}  // namespace
+
+extern "C" bool minifb_metal_window_read_pixel(MetalWindow *mw, int x, int y, uint8_t out_rgba[4]);
+
 extern "C" MetalWindow *minifb_metal_window_create(void *nswindow_ptr, int w, int h) {
   @autoreleasepool {
     if (!nswindow_ptr || w <= 0 || h <= 0) return nullptr;
@@ -176,6 +190,8 @@ extern "C" MetalWindow *minifb_metal_window_create(void *nswindow_ptr, int w, in
     layer.displaySyncEnabled = YES;
     layer.framebufferOnly = YES;
     layer.opaque = YES;
+    // By default a layer stretches its last frame over a new size until the next frame comes
+    layer.contentsGravity = kCAGravityTopLeft;
     layer.drawableSize = CGSizeMake(w, h);
     CGFloat scale = window.backingScaleFactor;
     if (scale > 0) layer.contentsScale = scale;
@@ -205,6 +221,7 @@ extern "C" bool minifb_metal_window_resize(MetalWindow *mw, int w, int h) {
 
     if (mw->width == w && mw->height == h && mw->retained) {
       mw->layer.drawableSize = CGSizeMake(w, h);
+      match_scale(mw);
       return true;
     }
 
@@ -212,11 +229,7 @@ extern "C" bool minifb_metal_window_resize(MetalWindow *mw, int w, int h) {
     if (!next) return false;
 
     mw->layer.drawableSize = CGSizeMake(w, h);
-    NSView *view = mw->view;
-    if (view && view.window) {
-      CGFloat scale = view.window.backingScaleFactor;
-      if (scale > 0) mw->layer.contentsScale = scale;
-    }
+    match_scale(mw);
     mw->retained = std::move(next);
     mw->width = w;
     mw->height = h;
@@ -228,6 +241,26 @@ extern "C" void minifb_metal_window_set_opaque(MetalWindow *mw, bool opaque) {
   @autoreleasepool {
     if (!mw || !mw->layer) return;
     mw->layer.opaque = opaque ? YES : NO;
+    // A see-through window shows what's behind it, and not the colour from `fill_rest`
+    if (!opaque) mw->layer.backgroundColor = nil;
+    mw->rest_filled = false;
+  }
+}
+
+// A window that got bigger shows its last frame at its top left until the next one comes. Give
+// the rest of it the colour of that frame's bottom right corner. Call it between two frames.
+extern "C" void minifb_metal_window_fill_rest(MetalWindow *mw) {
+  @autoreleasepool {
+    if (!mw || !mw->layer || !mw->layer.opaque || mw->rest_filled) return;
+    uint8_t c[4];
+    if (!minifb_metal_window_read_pixel(mw, mw->width - 1, mw->height - 1, c)) return;
+    CGColorRef colour = CGColorCreateSRGB(c[0] / 255.0, c[1] / 255.0, c[2] / 255.0, 1);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];   // otherwise the colour fades in
+    mw->layer.backgroundColor = colour;
+    [CATransaction commit];
+    CGColorRelease(colour);
+    mw->rest_filled = true;
   }
 }
 
@@ -251,6 +284,7 @@ extern "C" bool minifb_metal_window_present(MetalWindow *mw) {
     GrDirectContext *ctx = rt.window_context();
     if (!ctx || !rt.queue) return false;
 
+    mw->rest_filled = false;
     id<CAMetalDrawable> drawable = [mw->layer nextDrawable];
     if (!drawable) return false;
     id<MTLTexture> tex = drawable.texture;

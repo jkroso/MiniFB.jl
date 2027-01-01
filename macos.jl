@@ -83,7 +83,7 @@ struct MacSymbols
   window_is_focused::Ptr{Cvoid}
   window_is_miniaturized::Ptr{Cvoid}
   window_restore::Ptr{Cvoid}
-  window_set_live_resize_cb::Ptr{Cvoid}
+  window_set_resize_cb::Ptr{Cvoid}
   window_set_ime_rect::Ptr{Cvoid}
   window_get_ime_screen_rect::Ptr{Cvoid}
   window_get_cursor_pos::Ptr{Cvoid}
@@ -128,7 +128,7 @@ const MAC_SYMBOL_NAMES = (
   :minifb_macos_window_is_focused,
   :minifb_macos_window_is_miniaturized,
   :minifb_macos_window_restore,
-  :minifb_macos_window_set_live_resize_cb,
+  :minifb_macos_window_set_resize_cb,
   :minifb_macos_window_set_ime_rect,
   :minifb_macos_window_get_ime_screen_rect,
   :minifb_macos_window_get_cursor_pos,
@@ -294,7 +294,7 @@ const closing_windows = Set{UInt}()
 const last_scroll_by_wheel = Ref(false)
 const quit_requested = Threads.Atomic{Bool}(false)
 const animating_active = Ref(false)
-const in_live_resize_cb = Ref(false)
+const in_resize_cb = Ref(false)
 const drag_enter_fn = Ref{Any}(nothing)
 const drag_drop_fn = Ref{Any}(nothing)
 const event_text_buf = Vector{UInt8}(undef, 65536)
@@ -306,7 +306,7 @@ function __init__()
   last_scroll_by_wheel[] = false
   quit_requested[] = false
   animating_active[] = false
-  in_live_resize_cb[] = false
+  in_resize_cb[] = false
   drag_enter_fn[] = nothing
   drag_drop_fn[] = nothing
   nothing
@@ -595,11 +595,17 @@ function getscreen(w::AbstractWindow)
   scrs[i]
 end
 
-# --- Live resize callback (called synchronously inside CATransaction) --------
+# --- A new size --------------------------------------------------------------
 
-function live_resize_cb(mac_win::Ptr{Cvoid})::Cvoid
-  in_live_resize_cb[] && return nothing
-  in_live_resize_cb[] = true
+"""
+Draw a window at its new size while the loop waits for input. macOS calls this
+before it shows the new size, and shows both together. When the loop isn't
+waiting, it hears about the size on its next turn. `dragged` is true while the
+user drags an edge of the window.
+"""
+function resize_cb(mac_win::Ptr{Cvoid}, dragged::Bool)::Cvoid
+  (in_resize_cb[] || !idle[]) && return nothing
+  in_resize_cb[] = true
   try
     w = get(handle_to_window, mac_win, nothing)
     (w === nothing || w.handle != mac_win || !isopen(w) || should_close(w)) && return nothing
@@ -610,21 +616,25 @@ function live_resize_cb(mac_win::Ptr{Cvoid})::Cvoid
     (w.handle != mac_win || !isopen(w) || should_close(w)) && return nothing
     invokelatest(onbuffer_resize, w, (fbw, fbh))
     (w.handle != mac_win || !isopen(w) || should_close(w)) && return nothing
-    draw_now_fn[](w)
+    draw_now_fn[](w; dragged)
   catch e
-    @error "MiniFB live_resize_cb failed" exception=(e, catch_backtrace())
+    @error "MiniFB resize_cb failed" exception=(e, catch_backtrace())
   finally
-    in_live_resize_cb[] = false
+    in_resize_cb[] = false
   end
   nothing
 end
 
-"Programmatically resize `w` and invoke the live-resize handler (used by resize tests)."
+"Give `w` a size as a drag of its edge does (used by resize tests)."
 trigger_live_resize!(w::AbstractWindow, width::Integer, height::Integer) = begin
   s = resolve()
   (s === nothing || w.handle == C_NULL) && return nothing
+  sel(name) = ccall(:sel_registerName, Ptr{Cvoid}, (Cstring,), name)
+  delegate = ccall(:objc_msgSend, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}), native_handle(w), sel("delegate"))
+  tell(name) = ccall(:objc_msgSend, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}), delegate, sel(name), C_NULL)
+  tell("windowWillStartLiveResize:")
   ccall(s.window_set_size, Cvoid, (Ptr{Cvoid}, Cint, Cint), w.handle, Cint(width), Cint(height))
-  live_resize_cb(w.handle)
+  tell("windowDidEndLiveResize:")
   nothing
 end
 
@@ -686,8 +696,8 @@ function show!(w::AbstractWindow)
   handle_to_window[mac_win] = w
   delete!(closing_windows, objectid(w))
 
-  ccall(s.window_set_live_resize_cb, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}),
-        mac_win, @cfunction(live_resize_cb, Cvoid, (Ptr{Cvoid},)))
+  ccall(s.window_set_resize_cb, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}),
+        mac_win, @cfunction(resize_cb, Cvoid, (Ptr{Cvoid}, Bool)))
 
   isnothing(w.cursor) || apply_cursor!(w, w.cursor)
   ccall(s.window_show, Cvoid, (Ptr{Cvoid},), mac_win)
@@ -738,7 +748,7 @@ function shut!(w::AbstractWindow)
   mac_win = w.handle
   s = resolve()
   if mac_win != C_NULL
-    s === nothing || ccall(s.window_set_live_resize_cb, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}), mac_win, C_NULL)
+    s === nothing || ccall(s.window_set_resize_cb, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}), mac_win, C_NULL)
     delete!(handle_to_window, mac_win)
   end
   make_context_current(w)

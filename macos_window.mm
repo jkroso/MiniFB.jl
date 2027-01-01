@@ -102,7 +102,7 @@ struct MacWindow {
   MiniFBView *view = nil;
   MiniFBWindowDelegate *delegate = nil;
   NSCursor *cursor = nil;
-  void (*live_resize_cb)(void *) = nullptr;
+  void (*resize_cb)(void *, bool dragged) = nullptr;
   double ime_x = 0.0;
   double ime_y = 0.0;
   double ime_w = 0.0;
@@ -800,9 +800,15 @@ void move_display_link();
   if (!_macWindow) return;
   [_macWindow->gl update];
   push_resize_event(_macWindow);
-  if (_macWindow->window && [_macWindow->window inLiveResize] && _macWindow->live_resize_cb) {
-    _macWindow->live_resize_cb(_macWindow);
-  }
+  if (!_macWindow->resize_cb) return;
+  // macOS shows the new size when this returns, so the frame that the callback draws has to
+  // appear with it. A frame that comes later leaves the old one on the screen for a moment.
+  CALayer *layer = _macWindow->view.layer;
+  CAMetalLayer *metal = [layer isKindOfClass:[CAMetalLayer class]] ? (CAMetalLayer *)layer : nil;
+  const BOOL together = metal.presentsWithTransaction;
+  metal.presentsWithTransaction = YES;
+  _macWindow->resize_cb(_macWindow, _macWindow->in_live_resize);
+  metal.presentsWithTransaction = together;
 }
 
 - (void)windowDidMove:(NSNotification *)notification {
@@ -887,6 +893,9 @@ void push_resize_event(MacWindow *mw) {
   evt.x = backing.size.width;
   evt.y = backing.size.height;
   push_event(evt);
+  // Another app, or macOS itself, can change the size with no input that ends the loop's wait.
+  // A drag of the window's edge does end it, when the mouse button goes up.
+  if (!mw->in_live_resize) minifb_macos_wake();
 }
 
 void push_move_event(MacWindow *mw) {
@@ -1503,9 +1512,9 @@ extern "C" void minifb_macos_window_restore(MacWindow *mw) {
   }
 }
 
-extern "C" void minifb_macos_window_set_live_resize_cb(MacWindow *mw, void (*cb)(void *)) {
+extern "C" void minifb_macos_window_set_resize_cb(MacWindow *mw, void (*cb)(void *, bool)) {
   if (!mw) return;
-  mw->live_resize_cb = cb;
+  mw->resize_cb = cb;
 }
 
 extern "C" void minifb_macos_window_set_ime_rect(

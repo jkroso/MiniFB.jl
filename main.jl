@@ -221,15 +221,18 @@ end
 """
 Draw window `w` now, if the loop is waiting for input. While the user drags an
 edge of a window, macOS keeps the loop in that wait until the mouse button
-goes up. Throttles slow frames so the window edge keeps up with the mouse.
+goes up. When frames are slow and the edge is `dragged`, this skips some of the
+sizes, so that the edge keeps up with the mouse. For a skipped size, the window
+shows its last frame, unstretched, until the next one.
 """
-draw_now!(w::AbstractWindow) = begin
+draw_now!(w::AbstractWindow; dragged::Bool=true) = begin
   idle[] || return
   id = objectid(w)
   rested = time() - get(drawn, id, 0.0) - get(took, id, 0.0)
   rest = min(get(took, id, 0.0), MOST_REST)
-  if rested < rest && later!(rest - rested)
+  if dragged && rested < rest && later!(rest - rested)
     push!(behind, id)
+    is_metal_window(w) && MetalBridge.window_fill_rest!(metal_windows[id])
     return
   end
   idle[] = false

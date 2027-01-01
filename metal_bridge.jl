@@ -16,6 +16,7 @@ struct Symbols
   window_create::Ptr{Cvoid}
   window_resize::Ptr{Cvoid}
   window_set_opaque::Ptr{Cvoid}
+  window_fill_rest::Ptr{Cvoid}
   window_set_presents_with_transaction::Ptr{Cvoid}
   window_retained_surface::Ptr{Cvoid}
   window_present::Ptr{Cvoid}
@@ -52,6 +53,7 @@ const SYMBOL_NAMES = (
   :minifb_metal_window_create,
   :minifb_metal_window_resize,
   :minifb_metal_window_set_opaque,
+  :minifb_metal_window_fill_rest,
   :minifb_metal_window_set_presents_with_transaction,
   :minifb_metal_window_retained_surface,
   :minifb_metal_window_present,
@@ -225,6 +227,17 @@ function window_set_opaque!(mw::Ptr, opaque::Bool; path=library())
   s = resolve(path)
   (s === nothing || mw == C_NULL) && return nothing
   ccall(s.window_set_opaque, Cvoid, (Ptr{Cvoid}, Bool), Ptr{Cvoid}(mw), opaque)
+  nothing
+end
+
+"""
+Give the part of a window that its last frame doesn't cover the colour of that
+frame's bottom right corner. Call it between two frames.
+"""
+function window_fill_rest!(mw::Ptr; path=library())
+  s = resolve(path)
+  (s === nothing || mw == C_NULL) && return nothing
+  ccall(s.window_fill_rest, Cvoid, (Ptr{Cvoid},), Ptr{Cvoid}(mw))
   nothing
 end
 

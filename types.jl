@@ -395,7 +395,7 @@ const apply_position_fn = Ref{Function}((_, _) -> nothing)
 const apply_size_fn = Ref{Function}((_, _) -> nothing)
 const apply_title_fn = Ref{Function}((_, _) -> nothing)
 const getscreen_fn = Ref{Function}(_ -> Screen())
-const draw_now_fn = Ref{Function}(_ -> nothing)
+const draw_now_fn = Ref{Function}((_; dragged=true) -> nothing)
 
 "Update `w.position` from OS events without echoing a window move back."
 sync_position!(w::AbstractWindow, position) = begin

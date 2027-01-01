@@ -81,7 +81,7 @@ if Sys.isapple()
   const fn_win_is_focused = sym(:minifb_macos_window_is_focused)
   const fn_win_is_miniaturized = sym(:minifb_macos_window_is_miniaturized)
   const fn_win_restore = sym(:minifb_macos_window_restore)
-  const fn_win_set_live_resize_cb = sym(:minifb_macos_window_set_live_resize_cb)
+  const fn_win_set_resize_cb = sym(:minifb_macos_window_set_resize_cb)
   const fn_win_set_ime_rect = sym(:minifb_macos_window_set_ime_rect)
   const fn_win_get_ime_screen_rect = sym(:minifb_macos_window_get_ime_screen_rect)
   const fn_win_get_cursor_pos = sym(:minifb_macos_window_get_cursor_pos)
@@ -347,7 +347,7 @@ if Sys.isapple()
       GC.@preserve types ptrs ccall(fn_win_register_drag_types, Cvoid,
         (Ptr{Cvoid}, Ptr{Cstring}, Cint), mw, pointer(ptrs), Cint(length(ptrs)))
       ccall(fn_set_drag_callbacks, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}), C_NULL, C_NULL)
-      ccall(fn_win_set_live_resize_cb, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}), mw, C_NULL)
+      ccall(fn_win_set_resize_cb, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}), mw, C_NULL)
     finally
       ccall(fn_win_destroy, Cvoid, (Ptr{Cvoid},), mw)
     end
