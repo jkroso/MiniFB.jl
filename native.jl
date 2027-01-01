@@ -23,7 +23,7 @@ mutable struct Native{T}
   room::NTuple{2,Int}       # inside the frame, in the screen's pixels
   scale::Float32
   focused::Bool
-  hidden::Bool              # minimised, so there's nothing to draw
+  hidden::Bool              # minimised, so its frames aren't shown
   closing::Bool
   locked::Bool              # the pointer is hidden and held still: see `lock_cursor!` in main.jl
   far::NTuple{2,Float64}    # where a locked pointer would be by now, in the screen's pixels
@@ -224,15 +224,17 @@ end
 
 """
 Draw window `w`, whose OpenGL context is the current one, and show it with
-`swap(n)`. A frame of nothing leaves the window as it is.
+`swap(n)`. A frame of nothing leaves the window as it is. A minimised window
+has its frames too, as on a Mac, since a program does its work in them. They
+only aren't shown.
 """
 draw_native(swap, w::AbstractWindow) = begin
   n = native(w)
-  (n === nothing || n.hidden || minimum(n.room) <= 0) && return nothing
+  (n === nothing || minimum(n.room) <= 0) && return nothing
   make_context_current_fn[](n)
   glViewport(0, 0, n.room...)
   image = invokelatest(frame, w)
-  image === nothing && return nothing
+  (image === nothing || n.hidden) && return nothing
   if !(image isa Drawn)
     n.painter === nothing && (n.painter = GL.painter())
     GL.paint(n.painter, image)

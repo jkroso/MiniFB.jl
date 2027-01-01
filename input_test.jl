@@ -66,7 +66,8 @@ end
 
 const heard = Any[]
 const white = fill(RGBA{N0f8}(1, 1, 1, 1), 300, 400)
-MiniFB.frame(w::Window) = (w.title == "slow" && Libc.systemsleep(0.01); white)
+const frames = Ref(0)
+MiniFB.frame(w::Window) = (frames[] += 1; w.title == "slow" && Libc.systemsleep(0.01); white)
 MiniFB.onkey(w::Window, e::KeyPress{K}) where K = push!(heard, (:press, K, e.is_repeat, w.keys))
 MiniFB.onkey(w::Window, e::KeyRelease{K}) where K = push!(heard, (:release, K))
 MiniFB.ontype(w::Window, e::Typed) = push!(heard, (:type, e.char))
@@ -203,6 +204,23 @@ end
   settle()
   @test all(abs.(Shared.native(w).place .- spot) .<= 2)
   @test isapprox(w.position[1].value, 200, atol=2) && isapprox(w.position[2].value, 160, atol=2)
+end
+
+@testset "a minimised window still has its frames, and front! brings it back" begin
+  place, room = Shared.native(w).place, b.framebuffer_size(w)
+  after(() -> windows_ ? @ccall("user32".ShowWindow(w.handle::Ptr{Cvoid}, 6::Cint)::Cint) :
+                         (@ccall("libX11.so.6".XIconifyWindow(X.s!().display::Ptr{Cvoid}, Shared.native(w).system.id::Culong, 0::Cint)::Cint); flush_()),
+        () -> Shared.native(w).hidden, 1.5)
+  @test Shared.native(w).hidden
+  before = frames[]
+  b.redraw(w)
+  @test frames[] == before + 1 && b.framebuffer_size(w) == room
+  after(() -> (front!(w); flush_()), () -> !Shared.native(w).hidden && b.is_focused(w), 2.0)
+  settle()
+  @test !Shared.native(w).hidden && b.is_focused(w)
+  @test b.framebuffer_size(w) == room && all(abs.(Shared.native(w).place .- place) .<= 2)
+  b.redraw(w)
+  @test frames[] == before + 2
 end
 
 @testset "it fills the screen, and goes back where it was" begin

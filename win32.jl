@@ -446,7 +446,8 @@ hear(n::Native, message::UInt32, wide::UInt, long::Int) = begin
     end
     0
   elseif message == WM_MOVE
-    n.hidden && return 0
+    # Windows parks a minimised window far off the screen. `hidden` changes only after this message, both ways.
+    @ccall(user32.IsIconic(n.handle::Handle)::Cint) == 0 || return 0
     n.place = (low(long), high(long))
     note!(:place, w)
     0
