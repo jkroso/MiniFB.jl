@@ -6,6 +6,9 @@
 #     open!() || return                    # false when this computer hasn't got them
 #     font = shaper(typeface, 14f0)        # HarfBuzz's font for a Skia typeface at a size. `release` lets go of it.
 #     shape(font, letters, 1:5, script, rightward)   # the glyphs of some of the letters, from left to right
+#     advances(raw, font, "AV")           # how wide each letter is beside the next
+#     axes(typeface)                      # what a font with every weight in one file can change, and how far
+#     with_axes(typeface, axis => 650.0)  # that font with one of them set
 #
 # They come with the packages HarfBuzz_jll and FriBidi_jll. The libraries are
 # looked for the first time that something asks, so a Mac never loads them, and
@@ -25,7 +28,7 @@ const FRIBIDI = (Base.PkgId(Base.UUID("559328eb-81f9-559d-9380-de523a88c83c"), "
 
 const NAMES = Symbol[HARFBUZZ[3]..., FRIBIDI[3]...]
 const ADDRESS = fill(C_NULL, length(NAMES))
-const SKIA = fill(C_NULL, 3)   # what Skia knows of a typeface that its C functions don't say
+const SKIA = fill(C_NULL, 5)   # what Skia knows of a typeface that its C functions don't say
 const found = Ref{Union{Nothing,Bool}}(nothing)
 const guard = ReentrantLock()
 
@@ -40,11 +43,14 @@ macro hb(call)
   esc(:(@ccall $(Expr(:(::), Expr(:call, Expr(:$, :($(GlobalRef(@__MODULE__, :ADDRESS))[$i])), f.args[2:end]...), T))))
 end
 
-# C++ functions of SkTypeface: read a part of a table of the font, and say where a font with many weights is set. A
-# compiler writes what a function takes into its name, each in its own way.
+# C++ functions of SkTypeface: read a part of a table of the font, and say where a font with many weights is set,
+# what it can be set to, and make one that's set. A compiler writes what a function takes into its name, each in its
+# own way.
 const SKIA_NAMES = Sys.iswindows() ?
-  ("?getTableData@SkTypeface@@QEBA_KI_K0PEAX@Z", "?getTableSize@SkTypeface@@QEBA_KI@Z", "?getVariationDesignPosition@SkTypeface@@QEBAHQEAUCoordinate@VariationPosition@SkFontArguments@@H@Z") :
-  ("_ZNK10SkTypeface12getTableDataEjmmPv", "_ZNK10SkTypeface12getTableSizeEj", "_ZNK10SkTypeface26getVariationDesignPositionEPN15SkFontArguments17VariationPosition10CoordinateEi")
+  ("?getTableData@SkTypeface@@QEBA_KI_K0PEAX@Z", "?getTableSize@SkTypeface@@QEBA_KI@Z", "?getVariationDesignPosition@SkTypeface@@QEBAHQEAUCoordinate@VariationPosition@SkFontArguments@@H@Z",
+   "?getVariationDesignParameters@SkTypeface@@QEBAHQEAUAxis@Variation@SkFontParameters@@H@Z", raw"?makeClone@SkTypeface@@QEBA?AV?$sk_sp@VSkTypeface@@@@AEBUSkFontArguments@@@Z") :
+  ("_ZNK10SkTypeface12getTableDataEjmmPv", "_ZNK10SkTypeface12getTableSizeEj", "_ZNK10SkTypeface26getVariationDesignPositionEPN15SkFontArguments17VariationPosition10CoordinateEi",
+   "_ZNK10SkTypeface28getVariationDesignParametersEPN16SkFontParameters9Variation4AxisEi", "_ZNK10SkTypeface9makeCloneERK15SkFontArguments")
 
 "Find the libraries, the first time it's called. It's false when this computer hasn't got them."
 open!()::Bool = begin
@@ -129,15 +135,62 @@ shaper(typeface::Ptr, size::Real)::Handle = begin
   font = @hb hb_font_create(face(Handle(typeface))::Handle)::Handle
   scale = round(Cint, size * UNIT)
   @hb hb_font_set_scale(font::Handle, scale::Cint, scale::Cint)::Cvoid
-  # A font can have every weight in one file. This says which of them Skia draws.
-  n = ccall(SKIA[3], Cint, (Handle, Handle, Cint), typeface, C_NULL, 0)
-  if n > 0
-    at = Vector{Tuple{UInt32,Float32}}(undef, n)
-    ccall(SKIA[3], Cint, (Handle, Ptr{Tuple{UInt32,Float32}}, Cint), typeface, at, n)
-    @hb hb_font_set_variations(font::Handle, at::Ptr{Tuple{UInt32,Float32}}, UInt32(n)::UInt32)::Cvoid
-  end
+  at = position(Handle(typeface))
+  isempty(at) || @hb hb_font_set_variations(font::Handle, at::Ptr{Tuple{UInt32,Float32}}, UInt32(length(at))::UInt32)::Cvoid
   @hb hb_font_make_immutable(font::Handle)::Cvoid   # so that any thread can use it
   font
+end
+
+# A font can have every weight in one file. Such a font has axes, each with a name of four letters, like wght for its weight.
+
+"Where the axes of the typeface are set, which is what Skia draws. It's empty for a font without axes."
+position(typeface::Handle)::Vector{Tuple{UInt32,Float32}} = begin
+  n = ccall(SKIA[3], Cint, (Handle, Handle, Cint), typeface, C_NULL, 0)
+  n > 0 || return Tuple{UInt32,Float32}[]
+  at = Vector{Tuple{UInt32,Float32}}(undef, n)
+  ccall(SKIA[3], Cint, (Handle, Ptr{Tuple{UInt32,Float32}}, Cint), typeface, at, n)
+  at
+end
+
+struct Axis tag::UInt32; least::Float32; usual::Float32; most::Float32; flags::UInt16 end
+
+"The axes of a Skia typeface: the tag of each, with its least, its usual and its most"
+axes(typeface::Ptr)::Dict{UInt32,NTuple{3,Float64}} = begin
+  out = Dict{UInt32,NTuple{3,Float64}}()
+  (typeface != C_NULL && open!()) || return out
+  n = ccall(SKIA[4], Cint, (Handle, Handle, Cint), typeface, C_NULL, 0)
+  n > 0 || return out
+  found = Vector{Axis}(undef, n)
+  ccall(SKIA[4], Cint, (Handle, Ptr{Axis}, Cint), typeface, found, n)
+  foreach(a -> out[a.tag] = (a.least, a.usual, a.most), found)
+  out
+end
+
+"""
+A typeface like `typeface` with some of its axes set, or C_NULL when Skia can't
+make one. The others stay as they are. The caller lets go of it with
+`sk_typeface_unref`.
+"""
+with_axes(typeface::Ptr, set::Pair...)::Ptr{Skia.sk_typeface_t} = begin
+  (typeface != C_NULL && open!()) || return C_NULL
+  at = Dict(position(Handle(typeface)))
+  foreach(((tag, x),) -> at[tag] = Float32(x), set)
+  places = Tuple{UInt32,Float32}[(tag, x) for (tag, x) in at]
+  # Skia's SkFontArguments: which font of the file, then the places and how many there are. What's after that, about
+  # the colours of a font of emoji, stays 0. There's more room here than it takes.
+  arguments = zeros(UInt64, 16)
+  GC.@preserve places begin
+    arguments[2], arguments[3] = UInt64(pointer(places)), length(places)
+    # It hands back a counted pointer, a C++ object, in memory that the caller gives
+    @static if Sys.iswindows()
+      made = Ref{Handle}(C_NULL)
+      ccall(SKIA[5], Handle, (Handle, Ptr{Handle}, Ptr{UInt64}), typeface, made, arguments)
+      Ptr{Skia.sk_typeface_t}(made[])
+    else
+      # A value of more than 16 bytes is handed back that way too, so Julia gives the memory. The pointer is the first 8 bytes.
+      Ptr{Skia.sk_typeface_t}(ccall(SKIA[5], NTuple{3,UInt}, (Handle, Ptr{UInt64}), typeface, arguments)[1])
+    end
+  end
 end
 
 release(font::Handle) = font == C_NULL || ADDRESS[1] == C_NULL || @hb hb_font_destroy(font::Handle)::Cvoid
@@ -224,4 +277,18 @@ levels(text::Vector{UInt32}) = begin
   (Int(line[] & 1), out)
 end
 
-export open!, shaper, release, shape, Shape, scripts, levels, NO_LIGATURES, NO_ARROWS
+"""
+How wide each letter of `text` is beside the next, in the font `font`, when each
+is drawn alone with the glyph that `glyphs` names. It's nothing when HarfBuzz would
+draw other glyphs, as in Arabic.
+"""
+advances(font::Handle, text::Vector{UInt32}, glyphs::Vector{UInt16}) = begin
+  any(c -> leftward(c), text) && return nothing
+  script = scripts(text)
+  all(==(script[1]), script) || return nothing
+  found = shape(font, text, 1:length(text), script[1], false, NO_LIGATURES)
+  length(found) == length(text) && all(i -> found[i].letter == i && found[i].glyph == glyphs[i], eachindex(found)) || return nothing
+  Float64[g.advance for g in found]
+end
+
+export open!, shaper, release, shape, Shape, scripts, levels, advances, axes, with_axes, NO_LIGATURES, NO_ARROWS
