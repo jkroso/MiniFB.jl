@@ -6,7 +6,7 @@
 @use Test: @test, @testset, @test_broken
 @use Base64: base64decode
 @use "./main" => MiniFB
-@use "./main" Window Keys KeyPress KeyRelease MouseMove Typed Cursor clipboard clipboard! clipboard_files clipboard_picture lock_cursor! cmd_sides scrolled_by_wheel front! screens
+@use "./main" Window Keys KeyPress KeyRelease MouseMove Typed Cursor clipboard clipboard! clipboard_files clipboard_picture clipboard_picture! lock_cursor! cmd_sides scrolled_by_wheel front! screens
 @use "./x11" => X
 @use "./win32" => W
 @use "./native" => Shared
@@ -237,6 +237,32 @@ end
       open(io -> write(io, read(picture)), `xclip -selection clipboard -t image/png -i`, "w")
       settle(() -> clipboard_picture() !== nothing, 1.0)
       @test clipboard_picture() == ("png", read(picture)) && isempty(clipboard_files())
+    end
+    # A picture that this program copies, for another program
+    red = read(picture)
+    @test clipboard_picture!(red) && clipboard_picture() == ("png", red) && clipboard() == "" && isempty(clipboard_files())
+    @test !clipboard_picture!(UInt8[])
+    if windows_
+      # Windows' own programs get it as a bitmap
+      code = "Add-Type -AssemblyName System.Windows.Forms, System.Drawing; \$i = [Windows.Forms.Clipboard]::GetImage(); \"\$(\$i.Width) \$(\$i.Height) \$(\$i.GetPixel(1, 1).ToArgb())\""
+      @test split(read(`powershell -NoProfile -STA -Command $code`, String)) == ["3", "2", "-65536"]
+    else
+      # `name` of it as another program gets it, while this one runs its loop
+      got(name) = begin
+        out = Pipe()
+        p = run(pipeline(`xclip -selection clipboard -t $name -o`, stdout=out), wait=false)
+        close(out.in)
+        bytes = @async read(out)
+        settle(() -> (yield(); istaskdone(bytes)), 10.0)
+        fetch(bytes)
+      end
+      @test got("image/png") == red
+      @test split(String(got("TARGETS"))) == ["TARGETS", "image/png"]
+      # One that X can't send at once goes in parts
+      big = [red; rand(UInt8, 20_000_000)]
+      @test clipboard_picture!(big) && got("image/png") == big
+      clipboard!("é" ^ 9_000_000)
+      @test got("UTF8_STRING") == codeunits("é" ^ 9_000_000)
     end
   end
   clipboard!(before)

@@ -14,6 +14,7 @@
 @use "github.com/jkroso/Font.jl/units" px
 @use GeometryBasics: Vec2
 @use Colors: RGBA, N0f8, red, green, blue
+@use Skia
 @use "./types"...
 @use "./native"...
 @use "./native" => Shared
@@ -113,7 +114,7 @@ const choose_format = Ref{Handle}(C_NULL)
 const create_context = Ref{Handle}(C_NULL)
 const swap_interval = Ref{Handle}(C_NULL)
 # The number of the clipboard's text format, and of the arrow cursor
-const CF_DIB, CF_UNICODETEXT, CF_HDROP, IDC_ARROW = UInt32(8), UInt32(13), UInt32(15), 32512
+const CF_DIB, CF_UNICODETEXT, CF_HDROP, CF_DIBV5, IDC_ARROW = UInt32(8), UInt32(13), UInt32(15), UInt32(17), 32512
 const CURSORS = Dict{Symbol,Int}(:arrow => 32512, :ibeam => 32513, :crosshair => 32515, :hand => 32649, :ew_resize => 32644,
   :ns_resize => 32645, :nwse_resize => 32642, :nesw_resize => 32643, :resize_all => 32646, :not_allowed => 32648)
 "A cursor that MiniFB made, which it must destroy. Windows owns those of `CURSORS`."
@@ -969,15 +970,55 @@ end
 clipboard!(::AbstractWindow, text::AbstractString) = clipboard!(text)
 clipboard!(text::AbstractString) = with_clipboard(nothing) do
   units = wide(replace(String(text), "\r\n" => "\n", '\n' => "\r\n"))   # Windows' own programs want both characters
-  memory = @ccall kernel32.GlobalAlloc(2::UInt32, sizeof(units)::Csize_t)::Handle
-  memory == C_NULL && return nothing
-  place = @ccall kernel32.GlobalLock(memory::Handle)::Handle
-  GC.@preserve units unsafe_copyto!(Ptr{UInt16}(place), pointer(units), length(units))
-  @ccall kernel32.GlobalUnlock(memory::Handle)::Cint
   @ccall user32.EmptyClipboard()::Cint
-  # The clipboard owns the memory once it has it
-  @ccall(user32.SetClipboardData(CF_UNICODETEXT::UInt32, memory::Handle)::Handle) == C_NULL && @ccall kernel32.GlobalFree(memory::Handle)::Handle
+  put!_(CF_UNICODETEXT, units)
   nothing
+end
+
+"Put `data` on the clipboard, which is open, as `kind`. True when Windows took it."
+put!_(kind::UInt32, data::Vector) = begin
+  memory = @ccall kernel32.GlobalAlloc(2::UInt32, sizeof(data)::Csize_t)::Handle
+  memory == C_NULL && return false
+  place = @ccall kernel32.GlobalLock(memory::Handle)::Handle
+  GC.@preserve data unsafe_copyto!(Ptr{UInt8}(place), Ptr{UInt8}(pointer(data)), sizeof(data))
+  @ccall kernel32.GlobalUnlock(memory::Handle)::Cint
+  # The clipboard owns the memory once it has it
+  @ccall(user32.SetClipboardData(kind::UInt32, memory::Handle)::Handle) == C_NULL || return true
+  @ccall kernel32.GlobalFree(memory::Handle)::Handle
+  false
+end
+
+# A PNG file is what web browsers and Office take. Paint and older programs take the bitmap, and Windows makes the older kinds of it.
+clipboard_picture!(png::Vector{UInt8}) = begin
+  plain = bitmap(png)
+  plain === nothing && return false
+  kind = @ccall user32.RegisterClipboardFormatW(wide("PNG")::Ptr{UInt16})::UInt32
+  with_clipboard(false) do
+    @ccall user32.EmptyClipboard()::Cint
+    kind == 0 || put!_(kind, png)
+    put!_(CF_DIBV5, plain)
+  end
+end
+
+"The picture in the bytes of a PNG file as Windows keeps one on the clipboard: how big it is and what its bytes mean, then its rows from the last to the first. Nothing when it isn't a picture."
+bitmap(png::Vector{UInt8}) = begin
+  data = GC.@preserve png Skia.sk_data_new_with_copy(pointer(png), Csize_t(length(png)))
+  image = Skia.sk_image_new_from_encoded(data)
+  Skia.sk_data_unref(data)
+  image == C_NULL && return nothing
+  w, h = Int(Skia.sk_image_get_width(image)), Int(Skia.sk_image_get_height(image))
+  pixels = Matrix{UInt32}(undef, w, h)
+  info = Ref(Skia.sk_image_info_t(C_NULL, Skia.SK_COLOR_TYPE_BGRA_8888, Skia.SK_ALPHA_TYPE_UNPREMUL, w, h))
+  read = GC.@preserve info pixels Skia.sk_image_read_pixels(image, pointer_from_objref(info), pointer(pixels), Csize_t(4w), Cint(0), Cint(0), Skia.sk_image_caching_hint_t(0))
+  Skia.sk_image_unref(image)
+  read || return nothing
+  out = IOBuffer(sizehint=124 + 4w * h)
+  write(out, UInt32(124), Int32(w), Int32(h), UInt16(1), UInt16(32), UInt32(3), UInt32(4w * h), zeros(UInt32, 4),
+        0x00ff0000, 0x0000ff00, 0x000000ff, 0xff000000, 0x73524742, zeros(UInt32, 12), UInt32(4), zeros(UInt32, 3))
+  for row in h:-1:1
+    write(out, view(pixels, :, row))
+  end
+  take!(out)
 end
 
 "Forget what an earlier start of MiniFB left, as when an app that was built starts"

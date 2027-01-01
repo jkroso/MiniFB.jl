@@ -91,7 +91,7 @@ mutable struct Server
   swap_interval::Ptr{Cvoid}
   atoms::Dict{String,XID}
   helper::XID                   # a window that nobody sees, which has the clipboard
-  copied::String                # what this program put on the clipboard
+  copied::Union{String,Vector{UInt8}}   # what this program put on the clipboard: text, or a picture as a PNG file
   time::Culong                  # of the last event with one
   held::Set{Int}                # the keys that are down, to tell a press from a repeat
   hidden_cursor::XID
@@ -515,8 +515,13 @@ hear!(e::Ptr{UInt8}) = begin
   # An input method takes the keys that it makes a character of
   @ccall(libX11.XFilterEvent(e::Ptr{UInt8}, 0::XID)::Cint) != 0 && return nothing
   kind == SelectionRequest && return give_clipboard!(s, e)
-  kind == SelectionClear && return (s.copied = ""; nothing)
+  # Another program has the clipboard now, unless this one took it back before it heard of that
+  kind == SelectionClear && return (clipboard_owner() == :own || (s.copied = ""); nothing)
   id = at(XID, e, 32)
+  if kind == PropertyNotify && haskey(parts, (id, at(XID, e, 40)))
+    at(Cint, e, 56) == 1 && next_part!(s, id, at(XID, e, 40))   # 1 says that it was deleted
+    return nothing
+  end
   if id == s.root
     kind == PropertyNotify && at(XID, e, 40) == atom("RESOURCE_MANAGER") && rescale!(s)
     return nothing
@@ -822,13 +827,16 @@ copied_as(kinds) = begin
 end
 
 # What a program with no screen copied: it keeps it to itself
-const own_copy = Ref("")
+const own_copy = Ref{Union{String,Vector{UInt8}}}("")
 
 clipboard(::AbstractWindow) = clipboard()
 clipboard() = begin
   whose = clipboard_owner()
   whose == :none && return ""
-  whose == :own && return server[] === nothing ? own_copy[] : server[].copied
+  if whose == :own
+    own = server[] === nothing ? own_copy[] : server[].copied
+    return own isa String ? own : ""
+  end
   found = copied_as(("UTF8_STRING", "STRING"))
   found === nothing && return ""
   kind, text = found
@@ -842,7 +850,12 @@ clipboard_files() = begin
 end
 
 clipboard_picture() = begin
-  clipboard_owner() == :other || return nothing
+  whose = clipboard_owner()
+  if whose == :own
+    own = server[] === nothing ? own_copy[] : server[].copied
+    return own isa String ? nothing : ("png", copy(own))
+  end
+  whose == :other || return nothing
   found = copied_as(("image/png", "image/jpeg", "image/webp", "image/gif"))
   found === nothing || isempty(found[2]) ? nothing : (found[1][7:end], Vector{UInt8}(found[2]))
 end
@@ -851,32 +864,60 @@ end
 file_paths(list::AbstractString) = [unescape_url(replace(line[8:end], r"^localhost(?=/)" => "")) for line in split(list, r"\r?\n") if startswith(line, "file://")]
 
 clipboard!(::AbstractWindow, text::AbstractString) = clipboard!(text)
-clipboard!(text::AbstractString) = begin
+clipboard!(text::AbstractString) = (copy!_(String(text)); nothing)
+clipboard_picture!(png::Vector{UInt8}) = !isempty(png) && copy!_(png)
+
+"Put text or a picture on the clipboard. True when this program has the clipboard after that."
+copy!_(it) = begin
   s = server[]
-  s === nothing && return (own_copy[] = String(text); nothing)
-  s.copied = String(text)
+  s === nothing && return (own_copy[] = it; true)
+  s.copied = it
   @ccall libX11.XSetSelectionOwner(s.display::Display, atom("CLIPBOARD")::XID, s.helper::XID, 0::Culong)::Cint
+  clipboard_owner() == :own
+end
+
+# What's on its way to other programs in parts, since it's too long for one: by the window and the property that
+# a part goes in, what kind it is, and the bytes, with how many are gone. A program takes a part by deleting it.
+const parts = Dict{Tuple{XID,XID},Tuple{XID,Vector{UInt8},Base.RefValue{Int}}}()
+"How many bytes of a part"
+const PART = 200_000
+
+"Have the program with the window `asker` get `data` in parts"
+give_parts!(s::Server, asker::XID, place::XID, kind::XID, data) = begin
+  parts[(asker, place)] = (kind, data isa String ? Vector{UInt8}(data) : data, Ref(0))
+  @ccall libX11.XSelectInput(s.display::Display, asker::XID, 0x400000::Clong)::Cint
+  size = Culong[length(data isa String ? codeunits(data) : data)]
+  @ccall libX11.XChangeProperty(s.display::Display, asker::XID, place::XID, atom("INCR")::XID, 32::Cint, 0::Cint, size::Ptr{Culong}, 1::Cint)::Cint
+end
+
+"The program with the window `asker` took a part, so it gets the next one. An empty one is the end."
+next_part!(s::Server, asker::XID, place::XID) = begin
+  kind, data, gone = parts[(asker, place)]
+  some = data[gone[]+1:min(gone[] + PART, length(data))]
+  gone[] += length(some)
+  bytes!(asker, place, kind, some)
   @ccall libX11.XFlush(s.display::Display)::Cint
+  isempty(some) && delete!(parts, (asker, place))
   nothing
 end
 
-"Give the text that this program copied to the program that asks for it"
+"Give what this program copied to the program that asks for it"
 give_clipboard!(s::Server, e::Ptr{UInt8}) = begin
   asker, board, kind, place, when = (at(XID, e, 40), at(XID, e, 48), at(XID, e, 56), at(XID, e, 64), at(Culong, e, 72))
   place == 0 && (place = kind)
   name = atom_name(kind)
   gave = true
   if name == "TARGETS"
-    kinds = Culong[atom("TARGETS"), atom("UTF8_STRING"), atom("STRING"), atom("text/plain;charset=utf-8")]
+    kinds = Culong[atom(k) for k in (s.copied isa String ? ("TARGETS", "UTF8_STRING", "STRING", "text/plain;charset=utf-8") : ("TARGETS", "image/png"))]
     @ccall libX11.XChangeProperty(s.display::Display, asker::XID, place::XID, atom("ATOM")::XID, 32::Cint, 0::Cint, kinds::Ptr{Culong}, length(kinds)::Cint)::Cint
-  elseif name in ("UTF8_STRING", "STRING", "TEXT", "text/plain", "text/plain;charset=utf-8")
+  elseif s.copied isa String ? name in ("UTF8_STRING", "STRING", "TEXT", "text/plain", "text/plain;charset=utf-8") : name == "image/png"
     most = 4 * (Int(@ccall libX11.XMaxRequestSize(s.display::Display)::Clong) - 32)
     bigger = 4 * (Int(@ccall libX11.XExtendedMaxRequestSize(s.display::Display)::Clong) - 32)
     data = s.copied
     if sizeof(data) <= max(most, bigger)
       bytes!(asker, place, kind, data)
     else
-      gave = false
+      give_parts!(s, asker, place, kind, data)
     end
   else
     gave = false
@@ -1230,4 +1271,4 @@ set_opaque!(::AbstractWindow, ::Bool) = false   # every window here is opaque
 register_drag_types!(w::AbstractWindow, ::AbstractVector{<:AbstractString}) = w
 set_drag_handler!(_, _) = nothing
 
-__init__() = (server[] = nothing; empty!(drawables); spare_window[] = 0; trouble[] = ""; PINCH[] = 1.0; nothing)
+__init__() = (server[] = nothing; own_copy[] = ""; empty!(parts); empty!(drawables); spare_window[] = 0; trouble[] = ""; PINCH[] = 1.0; nothing)

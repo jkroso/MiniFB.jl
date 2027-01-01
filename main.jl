@@ -86,6 +86,8 @@ The picture that was copied, like a screenshot: the kind of its file, "png",
 there's none, and always with a Mac's own windows and with GLFW's.
 """
 clipboard_picture() = (b = backend(); isdefined(b, :clipboard_picture) ? b.clipboard_picture() : nothing)
+"Copy a picture, which `png` has as the bytes of a PNG file, for any program to paste. False when that didn't work, and always with a Mac's own windows and with GLFW's."
+clipboard_picture!(png::AbstractVector{UInt8}) = (b = backend(); isdefined(b, :clipboard_picture!) ? b.clipboard_picture!(Vector{UInt8}(png)) : false)
 """
 Hide the pointer and hold it still, so that `cursor_pos(w)` says how far the
 mouse has gone, as a 3D view needs. The pointer is let go while another window
